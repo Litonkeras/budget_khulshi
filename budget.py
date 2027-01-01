@@ -59,8 +59,8 @@ FILES = {
     "budget_vs_ach": os.path.join(DATA_DIR, "budget_vs_ach.pkl"),
     "monthly_target": os.path.join(DATA_DIR, "monthly_target.pkl"),
     "achievement_input": os.path.join(DATA_DIR, "achievement_input.pkl"),
-    "branch_comparison": os.path.join(DATA_DIR, "branch_comparison.pkl"),
-    "branch_monthly_ach": os.path.join(DATA_DIR, "branch_monthly_ach.pkl"),
+    "branch_targets_15": os.path.join(DATA_DIR, "branch_targets_15.pkl"),
+    "branch_monthly_ach_15": os.path.join(DATA_DIR, "branch_monthly_ach_15.pkl"),
 }
 
 MONTH_COLS = [
@@ -68,24 +68,37 @@ MONTH_COLS = [
     "Jan-27", "Feb-27", "Mar-27", "Apr-27", "May-27", "Jun-27",
 ]
 
+ALL_15_KPIS = [
+    "Active Branches (শাখার সংখ্যা)",
+    "Net Samity Added (নীট সমিতি)",
+    "Net Members (নীট সদস্য সংখ্যা)",
+    "Net Borrowers (নীট ঋণ গ্রহীতা)",
+    "Loan Disbursement (ঋণ বিতরণ)",
+    "Loan Recovery / Realization (ঋণ আদায়)",
+    "Loan Outstanding (ঋণ স্থিতি)",
+    "Savings Collection (সঞ্চয় আদায়)",
+    "Savings Refund (সঞ্চয় ফেরত)",
+    "Savings Balance (সঞ্চয় স্থিতি)",
+    "Savings Used in Loan (ঋণ কার্যক্রমে ব্যবহৃত সঞ্চয়)",
+    "Total Income (মোট আয়)",
+    "Total Expenditure (মোট ব্যয়)",
+    "Surplus Income (উদ্বৃত্ত আয়)",
+    "Fund Requirement (তহবিল চাহিদা - নীট)",
+]
+
 STOCK_KPIS_KEYWORDS = [
     "Active Branches", "Net Samity", "Net Members", "Net Borrowers",
     "Loan Outstanding", "Savings Balance", "Savings Used",
 ]
 
-BRANCH_KPI_LIST = [
-    "Net Members", "Net Borrowers", "Loan Disbursement",
-    "Loan Recovery", "Loan Outstanding", "Savings Balance", "Surplus Income",
-]
-
-BRANCH_TARGET_COL_MAP = {
-    "Net Members": "Net Members (Target)",
-    "Net Borrowers": "Net Borrowers (Target)",
-    "Loan Disbursement": "Loan Disbursement (Target)",
-    "Loan Recovery": "Loan Recovery (Target)",
-    "Loan Outstanding": "Loan Outstanding (Target)",
-    "Savings Balance": "Savings Balance (Target)",
-    "Surplus Income": "Surplus Income (Target)",
+EXCEL_BRANCH_COL_MAP = {
+    "Net Members (নীট সদস্য সংখ্যা)": "Net Members (Target)",
+    "Net Borrowers (নীট ঋণ গ্রহীতা)": "Net Borrowers (Target)",
+    "Loan Disbursement (ঋণ বিতরণ)": "Loan Disbursement (Target)",
+    "Loan Recovery / Realization (ঋণ আদায়)": "Loan Recovery (Target)",
+    "Loan Outstanding (ঋণ স্থিতি)": "Loan Outstanding (Target)",
+    "Savings Balance (সঞ্চয় স্থিতি)": "Savings Balance (Target)",
+    "Surplus Income (উদ্বৃত্ত আয়)": "Surplus Income (Target)",
 }
 
 # ---------------------------------------------------------
@@ -102,15 +115,57 @@ def format_bd_number(val: float) -> str:
         return f"{val / 1e5:.2f} লক্ষ"
     return f"{val:,.0f}"
 
-def create_empty_branch_monthly(branches: list[str]) -> pd.DataFrame:
+def summarize_values(vals: list[float], kpi_name: str) -> float:
+    if is_stock_kpi(kpi_name):
+        nz = [v for v in vals if v != 0]
+        return nz[-1] if nz else 0.0
+    return sum(vals)
+
+def create_branch_targets_15(branches: list[str], bc_excel: pd.DataFrame | None = None) -> pd.DataFrame:
+    rows = []
+    for idx, branch in enumerate(branches, start=1):
+        row = {"Sl": idx, "Branch Name": branch}
+        excel_row = None
+        if bc_excel is not None and not bc_excel.empty:
+            match = bc_excel[bc_excel["Branch Name"].astype(str).str.strip() == str(branch).strip()]
+            if not match.empty:
+                excel_row = match.iloc[0]
+
+        for kpi in ALL_15_KPIS:
+            val = 0.0
+            src_col = EXCEL_BRANCH_COL_MAP.get(kpi)
+            if excel_row is not None and src_col and src_col in excel_row:
+                val = float(pd.to_numeric(excel_row[src_col], errors="coerce") or 0.0)
+            row[kpi] = val
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+def create_branch_monthly_ach_15(branches: list[str]) -> pd.DataFrame:
     rows = []
     for branch in branches:
-        for kpi in BRANCH_KPI_LIST:
+        for kpi in ALL_15_KPIS:
             row = {"Branch Name": branch, "KPI": kpi}
             for m in MONTH_COLS:
                 row[m] = 0.0
             rows.append(row)
     return pd.DataFrame(rows)
+
+def normalize_15_kpis_df(df: pd.DataFrame, id_cols: list[str]) -> pd.DataFrame:
+    """যে কোনো আপলোড বা সেভ করা টেবিলে সব ১৫টি KPI নিশ্চিত করে।"""
+    out = df.copy()
+    if len(out) < len(ALL_15_KPIS):
+        existing = set(out["KPI"].astype(str)) if "KPI" in out.columns else set()
+        missing_rows = []
+        for idx, kpi in enumerate(ALL_15_KPIS, start=1):
+            if kpi not in existing:
+                r = {"Sl": idx, "KPI": kpi}
+                for col in out.columns:
+                    if col not in r:
+                        r[col] = 0.0
+                missing_rows.append(r)
+        if missing_rows:
+            out = pd.concat([out, pd.DataFrame(missing_rows)], ignore_index=True)
+    return out
 
 def parse_excel_workbook(file_obj):
     xls = pd.ExcelFile(file_obj)
@@ -154,40 +209,46 @@ def parse_excel_workbook(file_obj):
         bc[col] = pd.to_numeric(bc[col], errors="coerce").fillna(0.0)
 
     branches = bc["Branch Name"].dropna().tolist()
-    bma = create_empty_branch_monthly(branches)
-    return bva, mt, ai, bc, bma
+    bt_15 = create_branch_targets_15(branches, bc)
+    bma_15 = create_branch_monthly_ach_15(branches)
 
-def save_all_data(bva, mt, ai, bc, bma, filename="Khulshi Region Budget Dashboard 26-27.xlsx"):
+    return bva, mt, ai, bt_15, bma_15
+
+def save_all_data(bva, mt, ai, bt_15, bma_15, filename="Khulshi Region Budget Dashboard 26-27.xlsx"):
     bva.to_pickle(FILES["budget_vs_ach"])
     mt.to_pickle(FILES["monthly_target"])
     ai.to_pickle(FILES["achievement_input"])
-    bc.to_pickle(FILES["branch_comparison"])
-    bma.to_pickle(FILES["branch_monthly_ach"])
+    bt_15.to_pickle(FILES["branch_targets_15"])
+    bma_15.to_pickle(FILES["branch_monthly_ach_15"])
     with open(META_FILE, "w", encoding="utf-8") as f:
         json.dump({"filename": filename}, f, ensure_ascii=False)
 
 def load_all_data():
-    required = ["budget_vs_ach", "monthly_target", "achievement_input", "branch_comparison"]
+    required = ["budget_vs_ach", "monthly_target", "achievement_input", "branch_targets_15"]
     if not all(os.path.exists(FILES[k]) for k in required):
         return None, None, None, None, None, None
 
-    bva = pd.read_pickle(FILES["budget_vs_ach"])
-    mt = pd.read_pickle(FILES["monthly_target"])
-    ai = pd.read_pickle(FILES["achievement_input"])
-    bc = pd.read_pickle(FILES["branch_comparison"])
+    bva = normalize_15_kpis_df(pd.read_pickle(FILES["budget_vs_ach"]), ["Sl", "KPI"])
+    mt = normalize_15_kpis_df(pd.read_pickle(FILES["monthly_target"]), ["Sl", "KPI"])
+    ai = normalize_15_kpis_df(pd.read_pickle(FILES["achievement_input"]), ["Sl", "KPI"])
+    bt_15 = pd.read_pickle(FILES["branch_targets_15"])
 
-    branches = bc["Branch Name"].dropna().tolist()
-    if os.path.exists(FILES["branch_monthly_ach"]):
-        bma = pd.read_pickle(FILES["branch_monthly_ach"])
+    for kpi in ALL_15_KPIS:
+        if kpi not in bt_15.columns:
+            bt_15[kpi] = 0.0
+
+    branches = bt_15["Branch Name"].dropna().tolist()
+    if os.path.exists(FILES["branch_monthly_ach_15"]):
+        bma_15 = pd.read_pickle(FILES["branch_monthly_ach_15"])
     else:
-        bma = create_empty_branch_monthly(branches)
+        bma_15 = create_branch_monthly_ach_15(branches)
 
     filename = "Saved Workbook"
     if os.path.exists(META_FILE):
         with open(META_FILE, "r", encoding="utf-8") as f:
             filename = json.load(f).get("filename", filename)
 
-    return bva, mt, ai, bc, bma, filename
+    return bva, mt, ai, bt_15, bma_15, filename
 
 def delete_all_data():
     for path in list(FILES.values()) + [META_FILE, EXCEL_BACKUP]:
@@ -198,25 +259,14 @@ def aggregate_branch_monthly_to_region(ai_df: pd.DataFrame, bma_df: pd.DataFrame
     updated_ai = ai_df.copy()
     for idx, row in updated_ai.iterrows():
         kpi_name = str(row["KPI"])
-        matched_key = next((k for k in BRANCH_KPI_LIST if k.lower() in kpi_name.lower()), None)
-        if not matched_key:
-            continue
-
-        sub = bma_df[bma_df["KPI"] == matched_key]
+        sub = bma_df[bma_df["KPI"] == kpi_name]
         if sub.empty:
             continue
-
         for m in MONTH_COLS:
             vals = pd.to_numeric(sub[m], errors="coerce").fillna(0.0)
             if vals.sum() > 0:
-                updated_ai.loc[idx, m] = vals.max() if is_stock_kpi(matched_key) else vals.sum()
+                updated_ai.loc[idx, m] = vals.max() if is_stock_kpi(kpi_name) else vals.sum()
     return updated_ai
-
-def summarize_values(vals: list[float], kpi_name: str) -> float:
-    if is_stock_kpi(kpi_name):
-        nz = [v for v in vals if v != 0]
-        return nz[-1] if nz else 0.0
-    return sum(vals)
 
 def calculate_summary(bva_df, mt_df, ai_df) -> pd.DataFrame:
     rows = []
@@ -305,15 +355,15 @@ with st.sidebar:
         try:
             with open(EXCEL_BACKUP, "wb") as f:
                 f.write(uploaded_file.getbuffer())
-            bva_u, mt_u, ai_u, bc_u, bma_u = parse_excel_workbook(uploaded_file)
-            save_all_data(bva_u, mt_u, ai_u, bc_u, bma_u, filename=uploaded_file.name)
+            bva_u, mt_u, ai_u, bt_u, bma_u = parse_excel_workbook(uploaded_file)
+            save_all_data(bva_u, mt_u, ai_u, bt_u, bma_u, filename=uploaded_file.name)
             st.success("✅ ফাইলটি স্থায়ীভাবে সেভ হয়েছে!")
             st.rerun()
         except Exception as exc:
             st.error(f"ফাইল পড়তে সমস্যা হয়েছে: {exc}")
 
     st.divider()
-    bva_saved, mt_saved, ai_saved, bc_saved, bma_saved, saved_name = load_all_data()
+    bva_saved, mt_saved, ai_saved, bt_saved, bma_saved, saved_name = load_all_data()
 
     if saved_name:
         st.info(f"📌 **সংরক্ষিত ফাইল:**\n{saved_name}\n\n*(ডিলিট না করা পর্যন্ত তথ্য মুছবে না)*")
@@ -333,7 +383,7 @@ st.markdown(
     """
     <div class="main-header">
         <h1>📊 খুলশী অঞ্চল বাজেট ও অর্জন ড্যাশবোর্ড (FY 2026–2027)</h1>
-        <p>আঞ্চলিক ও শাখাভিত্তিক লক্ষ্যমাত্রা, মাসিক অর্জন এডিটিং, কাস্টম মাস-রেঞ্জ তুলনা ও আলাদা স্লাইডে গ্রাফ</p>
+        <p>সকল ১৫টি KPI-এর আঞ্চলিক ও শাখাভিত্তিক লক্ষ্যমাত্রা, মাসিক অর্জন এডিটিং, কাস্টম মাস-রেঞ্জ তুলনা ও আলাদা স্লাইডে গ্রাফ</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -344,15 +394,15 @@ if mt_saved is None:
     st.stop()
 
 summary_df = calculate_summary(bva_saved, mt_saved, ai_saved)
-branches = bc_saved["Branch Name"].dropna().tolist()
+branches = bt_saved["Branch Name"].dropna().tolist()
 
 # ---------------------------------------------------------
 # ৬. প্রধান ট্যাবসমূহ
 # ---------------------------------------------------------
 tab_exec, tab_range, tab_branch, tab_edit_t, tab_edit_a, tab_charts = st.tabs([
-    "🏠 আঞ্চলিক সামারি",
-    "🗓️ কাস্টম মাস-রেঞ্জ তুলনা",
-    "🏢 অঞ্চল ও শাখাভিত্তিক অর্জন",
+    "🏠 আঞ্চলিক সামারি (১৫ KPI)",
+    "🗓️ কাস্টম মাস-রেঞ্জ (১৫ KPI)",
+    "🏢 অঞ্চল ও শাখা (১৫ KPI)",
     "🎯 মান্থলি টার্গেট (এডিট)",
     "✍️ আঞ্চলিক অর্জন (এডিট)",
     "📈 গ্রাফিক্যাল স্লাইড (Charts)",
@@ -385,7 +435,7 @@ with tab_exec:
                     unsafe_allow_html=True,
                 )
 
-    st.markdown("### বাজেট বনাম অর্জন ও ঘাটতি বিশ্লেষণ")
+    st.markdown("### বাজেট বনাম অর্জন ও ঘাটতি বিশ্লেষণ (সব ১৫টি KPI)")
     styled_summary = summary_df.style.format({
         "Base (Jun-26)": "{:,.0f}",
         "Annual Target": "{:,.0f}",
@@ -395,11 +445,11 @@ with tab_exec:
         "Target Growth %": "{:.1f}%",
         "Actual Growth %": "{:.1f}%",
     }).map(style_pct, subset=["Achievement %"])
-    st.dataframe(styled_summary, use_container_width=True, hide_index=True, height=540)
+    st.dataframe(styled_summary, use_container_width=True, hide_index=True, height=560)
 
 # --- ট্যাব ২: কাস্টম মাস-রেঞ্জ তুলনা ---
 with tab_range:
-    st.subheader("🗓️ যেকোনো ২, ৫, ৬ বা একাধিক মাসের বাজেট বাস্তবায়ন তুলনা")
+    st.subheader("🗓️ যেকোনো ২, ৫, ৬ বা একাধিক মাসের বাজেট বাস্তবায়ন তুলনা (সব ১৫টি KPI)")
     c1, c2 = st.columns(2)
     with c1:
         start_m = st.selectbox("শুরুর মাস", MONTH_COLS, index=0)
@@ -423,33 +473,11 @@ with tab_range:
         .map(style_pct, subset=["Implementation %"])
         .map(style_variance, subset=["Variance (Ach - Target)"])
     )
-    st.dataframe(styled_range, use_container_width=True, hide_index=True, height=520)
+    st.dataframe(styled_range, use_container_width=True, hide_index=True, height=560)
 
-    with st.expander("🔍 একক KPI-এর নির্বাচিত মাসগুলোর বিস্তারিত"):
-        kpi_pick = st.selectbox("KPI নির্বাচন করুন", mt_saved["KPI"].tolist())
-        k_idx = mt_saved[mt_saved["KPI"] == kpi_pick].index[0]
-        detail_rows = []
-        for m in selected_months:
-            t_val = float(mt_saved.loc[k_idx, m])
-            a_val = float(ai_saved.loc[k_idx, m])
-            detail_rows.append({
-                "মাস": m,
-                "টার্গেট": t_val,
-                "অর্জন": a_val,
-                "পার্থক্য": a_val - t_val,
-                "বাস্তবায়ন %": (a_val / t_val * 100) if t_val != 0 else 0.0,
-            })
-        st.dataframe(
-            pd.DataFrame(detail_rows).style.format({
-                "টার্গেট": "{:,.0f}", "অর্জন": "{:,.0f}", "পার্থক্য": "{:+,.0f}", "বাস্তবায়ন %": "{:.1f}%",
-            }),
-            use_container_width=True,
-            hide_index=True,
-        )
-
-# --- ট্যাব ৩: অঞ্চল ও শাখাভিত্তিক অর্জন ও মাসিক এন্ট্রি ---
+# --- ট্যাব ৩: অঞ্চল ও শাখাভিত্তিক টার্গেট, অর্জন ও মাসিক এন্ট্রি (সব ১৫টি KPI) ---
 with tab_branch:
-    st.subheader("🏢 অঞ্চল ও শাখাভিত্তিক টার্গেট, অর্জন ও মাসিক এন্ট্রি")
+    st.subheader("🏢 অঞ্চল ও শাখাভিত্তিক টার্গেট, অর্জন ও মাসিক এন্ট্রি (সব ১৫টি KPI)")
     selected_view = st.selectbox(
         "অঞ্চল অথবা শাখা নির্বাচন করুন:",
         [REGION_OPTION] + branches,
@@ -457,14 +485,12 @@ with tab_branch:
     )
 
     if selected_view == REGION_OPTION:
-        st.info("📌 বর্তমানে **খুলশী অঞ্চলের সকল শাখার সমন্বিত (মোট)** টার্গেট ও অর্জন দেখানো হচ্ছে।")
+        st.info("📌 বর্তমানে **খুলশী অঞ্চলের সকল শাখার সমন্বিত (মোট)** টার্গেট ও অর্জন (সব ১৫টি KPI) দেখানো হচ্ছে।")
 
         region_rows = []
         monthly_breakdown = []
-        for kpi in BRANCH_KPI_LIST:
-            t_col = BRANCH_TARGET_COL_MAP[kpi]
-            total_target = float(bc_saved[t_col].sum())
-
+        for kpi in ALL_15_KPIS:
+            total_target = float(pd.to_numeric(bt_saved[kpi], errors="coerce").fillna(0.0).sum())
             sub_kpi = bma_saved[bma_saved["KPI"] == kpi]
             month_sums = [
                 float(pd.to_numeric(sub_kpi[m], errors="coerce").fillna(0.0).sum()) if not sub_kpi.empty else 0.0
@@ -475,7 +501,7 @@ with tab_branch:
 
             region_rows.append({
                 "সূচক (KPI)": kpi,
-                "আঞ্চলিক টার্গেট (মোট)": total_target,
+                "শাখাগুলোর মোট টার্গেট": total_target,
                 "এ পর্যন্ত অর্জন (মোট)": ach_val,
                 "ঘাটতি / বাকি": total_target - ach_val,
                 "অর্জন %": pct,
@@ -489,7 +515,7 @@ with tab_branch:
         st.dataframe(
             pd.DataFrame(region_rows)
             .style.format({
-                "আঞ্চলিক টার্গেট (মোট)": "{:,.0f}",
+                "শাখাগুলোর মোট টার্গেট": "{:,.0f}",
                 "এ পর্যন্ত অর্জন (মোট)": "{:,.0f}",
                 "ঘাটতি / বাকি": "{:,.0f}",
                 "অর্জন %": "{:.1f}%",
@@ -497,29 +523,39 @@ with tab_branch:
             .map(style_pct, subset=["অর্জন %"]),
             use_container_width=True,
             hide_index=True,
+            height=560,
         )
 
-        with st.expander("📅 খুলশী অঞ্চলের মাসভিত্তিক মোট অর্জন (সকল শাখার যোগফল)"):
+        with st.expander("📅 খুলশী অঞ্চলের মাসভিত্তিক মোট অর্জন (সব ১৫টি KPI)"):
             st.dataframe(
                 pd.DataFrame(monthly_breakdown).style.format({m: "{:,.0f}" for m in MONTH_COLS}),
                 use_container_width=True,
                 hide_index=True,
             )
 
-        st.caption("💡 মাসিক অর্জন এডিট করতে উপরের ড্রপডাউন থেকে যেকোনো একটি শাখা নির্বাচন করুন।")
+        with st.expander("🎯 শাখাগুলোর বার্ষিক টার্গেট এডিট করুন (সব ১৫টি KPI)"):
+            edited_bt = st.data_editor(
+                bt_saved,
+                use_container_width=True,
+                hide_index=True,
+                disabled=["Sl", "Branch Name"],
+                key="editor_bt_15",
+            )
+            if st.button("💾 শাখাগুলোর বার্ষিক টার্গেট সেভ করুন", type="primary"):
+                save_all_data(bva_saved, mt_saved, ai_saved, edited_bt, bma_saved, filename=saved_name)
+                st.success("✅ শাখাগুলোর বার্ষিক টার্গেট সেভ হয়েছে!")
+                st.rerun()
 
     else:
-        b_target_row = bc_saved[bc_saved["Branch Name"] == selected_view].iloc[0]
+        b_target_row = bt_saved[bt_saved["Branch Name"] == selected_view].iloc[0]
         sub_bma = bma_saved[bma_saved["Branch Name"] == selected_view].copy().reset_index(drop=True)
 
         branch_rows = []
-        for kpi in BRANCH_KPI_LIST:
+        for kpi in ALL_15_KPIS:
             row_match = sub_bma[sub_bma["KPI"] == kpi]
             vals = [float(row_match.iloc[0][m]) for m in MONTH_COLS] if not row_match.empty else [0.0] * len(MONTH_COLS)
             ach_val = summarize_values(vals, kpi)
-
-            t_col = BRANCH_TARGET_COL_MAP[kpi]
-            target_val = float(b_target_row[t_col])
+            target_val = float(b_target_row[kpi])
             pct = (ach_val / target_val * 100) if target_val != 0 else 0.0
 
             branch_rows.append({
@@ -541,20 +577,39 @@ with tab_branch:
             .map(style_pct, subset=["অর্জন %"]),
             use_container_width=True,
             hide_index=True,
+            height=560,
         )
 
-        st.markdown(f"#### ✍️ {selected_view} শাখার মাসিক অর্জন এডিট করুন (Jul-26 – Jun-27)")
+        st.markdown(f"#### 🎯 {selected_view} শাখার বার্ষিক টার্গেট এডিট করুন (সব ১৫টি KPI)")
+        branch_t_df = pd.DataFrame([
+            {"KPI": kpi, "Annual Target": float(b_target_row[kpi])}
+            for kpi in ALL_15_KPIS
+        ])
+        edited_branch_t = st.data_editor(
+            branch_t_df,
+            use_container_width=True,
+            hide_index=True,
+            disabled=["KPI"],
+            key=f"editor_bt_{selected_view}",
+            height=360,
+        )
+
+        st.markdown(f"#### ✍️ {selected_view} শাখার মাসিক অর্জন এডিট করুন (সব ১৫টি KPI)")
         edited_sub = st.data_editor(
             sub_bma.drop(columns=["Branch Name"]),
             use_container_width=True,
             hide_index=True,
             disabled=["KPI"],
             key=f"editor_bma_{selected_view}",
-            height=310,
+            height=420,
         )
 
         sync_region = st.checkbox("সেভ করার সময় আঞ্চলিক অর্জন (Achievement Input) স্বয়ংক্রিয়ভাবে আপডেট করুন", value=True)
-        if st.button(f"💾 {selected_view}-এর মাসিক অর্জন সেভ করুন", type="primary"):
+        if st.button(f"💾 {selected_view}-এর টার্গেট ও মাসিক অর্জন সেভ করুন", type="primary"):
+            updated_bt = bt_saved.copy()
+            for _, r in edited_branch_t.iterrows():
+                updated_bt.loc[updated_bt["Branch Name"] == selected_view, r["KPI"]] = float(r["Annual Target"] or 0.0)
+
             edited_sub_full = edited_sub.copy()
             edited_sub_full.insert(0, "Branch Name", selected_view)
             other_branches = bma_saved[bma_saved["Branch Name"] != selected_view]
@@ -565,31 +620,31 @@ with tab_branch:
                 if sync_region
                 else ai_saved
             )
-            save_all_data(bva_saved, mt_saved, updated_ai, bc_saved, updated_bma, filename=saved_name)
-            st.success(f"✅ {selected_view} শাখার অর্জন সেভ হয়েছে!")
+            save_all_data(bva_saved, mt_saved, updated_ai, updated_bt, updated_bma, filename=saved_name)
+            st.success(f"✅ {selected_view} শাখার টার্গেট ও মাসিক অর্জন সেভ হয়েছে!")
             st.rerun()
 
 # --- ট্যাব ৪: মান্থলি টার্গেট এডিট ---
 with tab_edit_t:
-    st.subheader("🎯 মাসিক বাজেট টার্গেট এডিট করুন")
-    edited_mt = st.data_editor(mt_saved, use_container_width=True, hide_index=True, disabled=["Sl", "KPI"], key="ed_mt", height=540)
+    st.subheader("🎯 মাসিক বাজেট টার্গেট এডিট করুন (সব ১৫টি KPI)")
+    edited_mt = st.data_editor(mt_saved, use_container_width=True, hide_index=True, disabled=["Sl", "KPI"], key="ed_mt", height=560)
     if st.button("💾 মান্থলি টার্গেট সেভ করুন", type="primary"):
-        save_all_data(bva_saved, edited_mt, ai_saved, bc_saved, bma_saved, filename=saved_name)
+        save_all_data(bva_saved, edited_mt, ai_saved, bt_saved, bma_saved, filename=saved_name)
         st.success("✅ মান্থলি টার্গেট সেভ হয়েছে!")
         st.rerun()
 
 # --- ট্যাব ৫: আঞ্চলিক অর্জন এডিট ---
 with tab_edit_a:
-    st.subheader("✍️ আঞ্চলিক মাসিক অর্জন এডিট করুন")
-    edited_ai = st.data_editor(ai_saved, use_container_width=True, hide_index=True, disabled=["Sl", "KPI"], key="ed_ai", height=540)
+    st.subheader("✍️ আঞ্চলিক মাসিক অর্জন এডিট করুন (সব ১৫টি KPI)")
+    edited_ai = st.data_editor(ai_saved, use_container_width=True, hide_index=True, disabled=["Sl", "KPI"], key="ed_ai", height=560)
     if st.button("💾 আঞ্চলিক অর্জন সেভ করুন", type="primary"):
-        save_all_data(bva_saved, mt_saved, edited_ai, bc_saved, bma_saved, filename=saved_name)
+        save_all_data(bva_saved, mt_saved, edited_ai, bt_saved, bma_saved, filename=saved_name)
         st.success("✅ আঞ্চলিক অর্জন সেভ হয়েছে!")
         st.rerun()
 
 # --- ট্যাব ৬: গ্রাফিক্যাল স্লাইড ---
 with tab_charts:
-    st.subheader("📈 গ্রাফিক্যাল স্লাইড ও ভিজ্যুয়াল রিপোর্ট")
+    st.subheader("📈 গ্রাফিক্যাল স্লাইড ও ভিজ্যুয়াল রিপোর্ট (সব ১৫টি KPI)")
     slide = st.radio(
         "স্লাইড নির্বাচন করুন:",
         [
@@ -609,13 +664,13 @@ with tab_charts:
             text=summary_df["Achievement %"].apply(lambda x: f"{x:.1f}%"),
             color="Achievement %",
             color_continuous_scale=["#d9534f", "#f0ad4e", "#5cb85c"],
-            title="KPI ভিত্তিক বার্ষিক লক্ষ্যমাত্রা অর্জনের শতকরা হার (%)",
+            title="সব ১৫টি KPI-এর বার্ষিক লক্ষ্যমাত্রা অর্জনের শতকরা হার (%)",
         )
-        fig.update_layout(height=580, yaxis=dict(autorange="reversed"))
+        fig.update_layout(height=620, yaxis=dict(autorange="reversed"))
         st.plotly_chart(fig, use_container_width=True)
 
     elif slide == "স্লাইড ২: মাসিক টার্গেট বনাম অর্জন ট্রেন্ড":
-        sel_kpi = st.selectbox("KPI বাছাই করুন", mt_saved["KPI"].tolist(), key="chart_kpi_pick")
+        sel_kpi = st.selectbox("KPI বাছাই করুন", ALL_15_KPIS, key="chart_kpi_pick")
         k_idx = mt_saved[mt_saved["KPI"] == sel_kpi].index[0]
         fig = go.Figure()
         fig.add_trace(go.Bar(x=MONTH_COLS, y=[mt_saved.loc[k_idx, m] for m in MONTH_COLS], name="টার্গেট", marker_color="#1b6ca8"))
@@ -632,7 +687,14 @@ with tab_charts:
         st.plotly_chart(fig, use_container_width=True)
 
     else:
-        metric_col = st.selectbox("তুলনার বিষয় নির্বাচন করুন", bc_saved.columns[2:].tolist())
-        fig = px.bar(bc_saved, x="Branch Name", y=metric_col, color="Branch Name", text_auto=".2s", title=f"শাখাভিত্তিক {metric_col}")
+        metric_col = st.selectbox("তুলনার বিষয় নির্বাচন করুন", ALL_15_KPIS, key="chart_branch_kpi")
+        fig = px.bar(
+            bt_saved,
+            x="Branch Name",
+            y=metric_col,
+            color="Branch Name",
+            text_auto=".2s",
+            title=f"শাখাভিত্তিক {metric_col}",
+        )
         fig.update_layout(height=480, showlegend=False)
         st.plotly_chart(fig, use_container_width=True)

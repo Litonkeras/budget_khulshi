@@ -1,4 +1,5 @@
 import json
+from io import BytesIO
 from pathlib import Path
 import numpy as np
 import openpyxl
@@ -32,7 +33,6 @@ MONTH_COLS = [
     (11, "Mar-26"), (12, "Apr-26"), (13, "May-26"), (14, "Jun-26"),
 ]
 
-# খুলশী অঞ্চলের প্রথম ধাপের (R6-R26) মূল লাইন-আইটেম ম্যাপিং
 STAGE_1_ROWS = {
     6: "শাখার সংখ্যা",
     7: "নীট সমিতির সংখ্যা",
@@ -51,7 +51,7 @@ STAGE_1_ROWS = {
 }
 
 
-def _to_float(val):
+def _to_float(val) -> float:
     if val is None or val == "":
         return 0.0
     try:
@@ -62,7 +62,6 @@ def _to_float(val):
 
 
 def parse_excel_bytes(file_bytes: bytes) -> dict:
-    from io import BytesIO
     wb = openpyxl.load_workbook(BytesIO(file_bytes), data_only=True)
     parsed = {}
     for sheet in TARGET_SHEETS:
@@ -98,12 +97,12 @@ def load_edits() -> dict:
     return {}
 
 
-def save_edits(edits: dict):
+def save_edits(edits: dict) -> None:
     EDIT_FILE.write_text(json.dumps(edits, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def style_variance(val):
-    if pd.isna(val):
+def style_variance(val) -> str:
+    if val is None or pd.isna(val):
         return ""
     if val > 0:
         return "background-color: #dcfce7; color: #166534; font-weight: 600;"
@@ -116,6 +115,7 @@ def ai_insight_summary(df_m: pd.DataFrame, entity_name: str, metric_name: str) -
     notes = []
     if df_m.empty:
         return notes
+
     ach_rates = df_m["Achievement %"].replace([np.inf, -np.inf], np.nan).dropna()
     if not ach_rates.empty:
         best_m = df_m.loc[ach_rates.idxmax(), "Month"]
@@ -129,17 +129,15 @@ def ai_insight_summary(df_m: pd.DataFrame, entity_name: str, metric_name: str) -
             from sklearn.linear_model import LinearRegression
             X = np.arange(len(df_m)).reshape(-1, 1)
             y = df_m["Actual"].values
-            model = LinearRegression().fit(X, y)
-            slope = model.coef_[0]
+            slope = LinearRegression().fit(X, y).coef_[0]
             trend = "ঊর্ধ্বমুখী (Positive)" if slope > 0 else "নিম্নমুখী (Negative)"
             notes.append(f"**AI ট্রেন্ড বিশ্লেষণ ({entity_name} - {metric_name}):** সামগ্রিক ধারা {trend}।")
         except Exception:
-            avg_mom = mom.mean()
-            notes.append(f"**গড় MoM গ্রোথ:** {avg_mom:.2f}%")
+            notes.append(f"**গড় MoM গ্রোথ:** {mom.mean():.2f}%")
     return notes
 
 
-# --- Sidebar: Upload & Persistence Controls ---
+# --- Sidebar ---
 st.sidebar.title("⚙️ নিয়ন্ত্রণ ও ডাটা স্টোরেজ")
 state = load_persisted_state()
 edits = load_edits()
@@ -149,24 +147,21 @@ uploaded = st.sidebar.file_uploader(
     type=["xlsx"],
     help="আপলোড করলে স্থায়ীভাবে সংরক্ষিত হবে; আপনি ডিলিট না করা পর্যন্ত মুছবে না।",
 )
-if uploaded is not None:
-    if st.sidebar.button("আপলোডকৃত ফাইল স্থায়ীভাবে সেভ করুন", type="primary"):
-        new_state = parse_excel_bytes(uploaded.getvalue())
-        if new_state:
-            STATE_FILE.write_text(json.dumps(new_state, ensure_ascii=False), encoding="utf-8")
-            state = new_state
-            st.sidebar.success("ফাইল সফলভাবে সংরক্ষিত হয়েছে!")
-            st.rerun()
-        else:
-            st.sidebar.error("প্রয়োজনীয় শিটগুলো (Khulshi Region ও ৬টি শাখা) পাওয়া যায়নি।")
+if uploaded is not None and st.sidebar.button("আপলোডকৃত ফাইল স্থায়ীভাবে সেভ করুন", type="primary"):
+    new_state = parse_excel_bytes(uploaded.getvalue())
+    if new_state:
+        STATE_FILE.write_text(json.dumps(new_state, ensure_ascii=False), encoding="utf-8")
+        st.sidebar.success("ফাইল সফলভাবে সংরক্ষিত হয়েছে!")
+        st.rerun()
+    else:
+        st.sidebar.error("প্রয়োজনীয় শিটগুলো (Khulshi Region ও ৬টি শাখা) পাওয়া যায়নি।")
 
 with st.sidebar.expander("🗑️ ডাটা রিসেট (শুধুমাত্র ম্যানুয়াল)"):
     confirm_del = st.checkbox("আমি নিশ্চিত, সংরক্ষিত ডাটা মুছে ফেলতে চাই")
     if st.button("সংরক্ষিত ডাটা ডিলিট করুন", disabled=not confirm_del):
-        if STATE_FILE.exists():
-            STATE_FILE.unlink()
-        if EDIT_FILE.exists():
-            EDIT_FILE.unlink()
+        for f in (STATE_FILE, EDIT_FILE):
+            if f.exists():
+                f.unlink()
         st.sidebar.warning("ডাটা মুছে ফেলা হয়েছে।")
         st.rerun()
 
@@ -180,32 +175,27 @@ selected_entity = st.selectbox("অঞ্চল বা শাখা নির্
 metric_row_choice = st.selectbox(
     "তুলনা ও এডিটের জন্য মূল সূচক নির্বাচন করুন",
     options=list(STAGE_1_ROWS.keys()),
-    index=4,  # (ক) ঋণ বিতরণ
+    index=4,
     format_func=lambda r: f"R{r} — {STAGE_1_ROWS[r]}",
 )
 
-# --- Stage 1: Khulshi Region Opening Overview ---
+# --- Stage 1 Overview ---
 st.markdown("## 🏛️ খুলশী অঞ্চলের প্রথম ধাপ (Stage 1 Overview)")
 kr_rows = state.get("Khulshi Region", {})
 kpi_cols = st.columns(4)
-key_rows = [8, 9, 10, 11]
-for idx, r_id in enumerate(key_rows):
-    item = kr_rows.get(str(r_id), {})
-    vals = item.get("values", {})
-    yt = vals.get("Year_Total", 0.0)
-    base = vals.get("Base_Jun25", 0.0)
-    delta = yt - base
+for idx, r_id in enumerate([8, 9, 10, 11]):
+    vals = kr_rows.get(str(r_id), {}).get("values", {})
+    yt = _to_float(vals.get("Year_Total", 0.0))
+    base = _to_float(vals.get("Base_Jun25", 0.0))
     kpi_cols[idx].metric(
         label=STAGE_1_ROWS.get(r_id, f"Row {r_id}"),
         value=f"{yt:,.0f}",
-        delta=f"{delta:+,.0f} vs Jun-25",
+        delta=f"{yt - base:+,.0f} vs Jun-25",
     )
 
-# --- Build Monthly Target vs Actual Table (with mobile/desktop edits) ---
-entity_rows = state[selected_entity]
+# --- Monthly Data ---
 row_key = str(metric_row_choice)
-base_values = entity_rows.get(row_key, {}).get("values", {})
-
+base_values = state[selected_entity].get(row_key, {}).get("values", {})
 entity_edits = edits.get(selected_entity, {}).get(row_key, {})
 
 records = []
@@ -218,7 +208,11 @@ for _, m_name in MONTH_COLS:
 
     variance = actual_val - target_val
     ach_pct = (actual_val / target_val * 100.0) if target_val else 0.0
-    mom_pct = ((actual_val - prev_actual) / abs(prev_actual) * 100.0) if (prev_actual not in (None, 0)) else np.nan
+    mom_pct = (
+        ((actual_val - prev_actual) / abs(prev_actual) * 100.0)
+        if (prev_actual not in (None, 0))
+        else np.nan
+    )
     prev_actual = actual_val
 
     records.append({
@@ -259,14 +253,16 @@ with tab1:
         st.success("মাসিক টার্গেট ও অর্জন সংরক্ষিত হয়েছে!")
         st.rerun()
 
-    # Recompute variance with current edits for display
     disp = edited_df.copy()
     disp["Target"] = disp["Target"].apply(_to_float)
     disp["Actual"] = disp["Actual"].apply(_to_float)
     disp["Variance"] = disp["Actual"] - disp["Target"]
-    disp["Achievement %"] = np.where(disp["Target"] != 0, disp["Actual"] / disp["Target"] * 100.0, 0.0).round(2)
+    disp["Achievement %"] = np.where(
+        disp["Target"] != 0, disp["Actual"] / disp["Target"] * 100.0, 0.0
+    ).round(2)
+
     st.dataframe(
-        disp.style.applymap(style_variance, subset=["Variance"]).format({
+        disp.style.map(style_variance, subset=["Variance"]).format({
             "Target": "{:,.0f}",
             "Actual": "{:,.0f}",
             "Variance": "{:+,.0f}",
@@ -279,7 +275,7 @@ with tab1:
 with tab2:
     st.subheader(f"{selected_entity} — Month-over-Month তুলনা")
     st.dataframe(
-        df_monthly.style.applymap(style_variance, subset=["Variance", "MoM Growth %"]).format({
+        df_monthly.style.map(style_variance, subset=["Variance", "MoM Growth %"]).format({
             "Target": "{:,.0f}",
             "Actual": "{:,.0f}",
             "Variance": "{:+,.0f}",
@@ -312,9 +308,10 @@ with tab3:
             "Variance": var,
             "Achievement %": round(ach, 2),
         })
+
     df_comp = pd.DataFrame(comp_rows)
     st.dataframe(
-        df_comp.style.applymap(style_variance, subset=["Variance"]).format({
+        df_comp.style.map(style_variance, subset=["Variance"]).format({
             "Annual Target": "{:,.0f}",
             "Annual Actual": "{:,.0f}",
             "Variance": "{:+,.0f}",

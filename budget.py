@@ -9,7 +9,7 @@ import pandas as pd
 import streamlit as st
 
 st.set_page_config(
-    page_title="খুলসি বাজেট ড্যাশবোর্ড (এডিটেবল)",
+    page_title="খুলসি বাজেট ড্যাশবোর্ড (৯ পার্ট ড্রপডাউন)",
     page_icon="📊",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -17,7 +17,7 @@ st.set_page_config(
 
 STORAGE_DIR = Path("budget_store")
 STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-STATE_FILE = STORAGE_DIR / "active_budget.json"
+STATE_FILE = STORAGE_DIR / "multi_part_budget.json"
 UPLOAD_BACKUP_FILE = STORAGE_DIR / "uploaded_source.xlsx"
 DEFAULT_FILE = Path("Khulshi Budget Dashboard.xlsx")
 
@@ -32,48 +32,87 @@ def _file_sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def parse_dashboard_sheet(file_path: Path) -> Tuple[pd.DataFrame, Dict]:
+def parse_all_parts(file_path: Path) -> Tuple[Dict[str, Dict], Dict]:
     """
-    Khulshi Budget Dashboard.xlsx-এর প্রথম শিট ('Dashboard') থেকে
-    ৫১টি কম্পোনেন্ট, জুন '২৫ (প্রকৃত) এবং মাসিক বাজেট/টার্গেট বের করে।
+    Lists ও Parts_Data শিট পড়ে ৯টি পার্টের আলাদা টেবিল তৈরি করে।
     """
     wb = openpyxl.load_workbook(file_path, data_only=True)
-    sheet_name = "Dashboard" if "Dashboard" in wb.sheetnames else wb.sheetnames[0]
-    ws = wb[sheet_name]
 
-    title_org = ws.cell(1, 1).value or "সোসাইটি ফর ডেভেলপমেন্ট ইনিশিয়েটিভস (এসডিআই)"
-    part_name = ws.cell(4, 3).value or "২. খুলসি অঞ্চল (সমন্বিত আয়-ব্যয়)"
-    headers = [ws.cell(11, c).value for c in range(4, 16)]
-    month_labels = [str(h).strip() if h else MONTH_COLS_DEFAULT[i] for i, h in enumerate(headers)]
+    org_title = "সোসাইটি ফর ডেভেলপমেন্ট ইনিশিয়েটিভস (এসডিআই)"
+    if "Dashboard" in wb.sheetnames:
+        ws_d = wb["Dashboard"]
+        org_title = ws_d.cell(1, 1).value or org_title
+        headers = [ws_d.cell(11, c).value for c in range(4, 16)]
+        month_labels = [str(h).strip() if h else MONTH_COLS_DEFAULT[i] for i, h in enumerate(headers)]
+    else:
+        month_labels = MONTH_COLS_DEFAULT
 
-    records: List[Dict] = []
-    for r in range(12, 63):
-        seq = ws.cell(r, 1).value
-        name = ws.cell(r, 2).value
-        if name is None and seq is None:
-            continue
-        june25 = float(ws.cell(r, 3).value or 0.0)
-        vals = [float(ws.cell(r, c).value or 0.0) for c in range(4, 16)]
-        annual_sheet = float(ws.cell(r, 16).value or sum(vals[:11]))
+    lists_df = pd.read_excel(file_path, sheet_name="Lists") if "Lists" in wb.sheetnames else pd.DataFrame()
+    parts_df = pd.read_excel(file_path, sheet_name="Parts_Data") if "Parts_Data" in wb.sheetnames else pd.DataFrame()
 
-        row_dict: Dict = {
-            "ক্রমিক": int(seq) if isinstance(seq, (int, float)) else r - 11,
-            "কম্পোনেন্ট": str(name).strip(),
-            "জুন '২৫ (প্রকৃত)": june25,
+    part_order: List[str] = []
+    part_meta: Dict[str, Dict] = {}
+
+    if not lists_df.empty and "পার্টের নাম" in lists_df.columns:
+        for _, r in lists_df.iterrows():
+            p_name = str(r["পার্টের নাম"]).strip()
+            if p_name and p_name not in part_order:
+                part_order.append(p_name)
+                part_meta[p_name] = {
+                    "title": str(r.get("পার্টের শিরোনাম", p_name)),
+                    "topic": str(r.get("মূল বিষয়", "")),
+                    "expected_rows": int(r.get("প্রয়োজনীয় রো সংখ্যা", 0) or 0),
+                    "sheet_ref": str(r.get("শিট নাম", "")),
+                }
+
+    if not parts_df.empty and "Part_Name" in parts_df.columns:
+        for p_name in parts_df["Part_Name"].dropna().astype(str).str.strip().unique():
+            if p_name not in part_order:
+                part_order.append(p_name)
+                part_meta[p_name] = {"title": p_name, "topic": "", "expected_rows": 0, "sheet_ref": ""}
+
+    parts_data: Dict[str, Dict] = {}
+    col_map = [f"Col_{i}" for i in range(2, 18)]  # Col_2 = June '25, Col_3..Col_14 = Months, Col_15..Col_17 = Totals
+
+    for p_name in part_order:
+        sub = parts_df[parts_df["Part_Name"].astype(str).str.strip() == p_name] if not parts_df.empty else pd.DataFrame()
+        records: List[Dict] = []
+
+        if not sub.empty:
+            for idx, (_, row) in enumerate(sub.iterrows(), start=1):
+                seq_val = row.get("Part_Seq", idx)
+                seq = int(seq_val) if pd.notna(seq_val) else idx
+                comp_name = str(row.get("Component") or row.get("Raw_Label") or f"Row {idx}").strip()
+
+                vals = [float(row.get(c, 0.0) or 0.0) if pd.notna(row.get(c, 0.0)) else 0.0 for c in col_map]
+                june25 = vals[0]
+                m_vals = vals[1:13]  # 12 columns matching Dashboard months
+
+                rec = {
+                    "ক্রমিক": seq,
+                    "কম্পোনেন্ট": comp_name,
+                    "জুন '২৫ (প্রকৃত)": june25,
+                }
+                for i, m_label in enumerate(month_labels):
+                    rec[m_label] = m_vals[i] if i < len(m_vals) else 0.0
+                records.append(rec)
+
+        df = pd.DataFrame(records) if records else pd.DataFrame(
+            columns=["ক্রমিক", "কম্পোনেন্ট", "জুন '২৫ (প্রকৃত)"] + month_labels
+        )
+        parts_data[p_name] = {
+            "meta": part_meta.get(p_name, {"title": p_name, "topic": "", "expected_rows": 0, "sheet_ref": ""}),
+            "target": df.to_dict(orient="records"),
+            "actual": df.to_dict(orient="records"),
         }
-        for i, m in enumerate(month_labels):
-            row_dict[m] = vals[i]
-        row_dict["বার্ষিক_মূল"] = annual_sheet
-        records.append(row_dict)
 
-    df = pd.DataFrame(records)
-    meta = {
-        "org": str(title_org),
-        "part": str(part_name),
+    global_meta = {
+        "org": str(org_title),
         "months": month_labels,
+        "part_order": part_order,
         "source_name": file_path.name,
     }
-    return df, meta
+    return parts_data, global_meta
 
 
 def save_state(payload: Dict) -> None:
@@ -91,36 +130,52 @@ def load_state() -> Optional[Dict]:
         return None
 
 
-def build_initial_state(file_path: Path, file_hash: str) -> Dict:
-    target_df, meta = parse_dashboard_sheet(file_path)
-    actual_df = target_df.copy()
-    # শুরুতে অর্জন (Actual) কলামগুলো টার্গেটের কপি হিসেবে রাখা হয় যাতে ব্যবহারকারী সহজে এডিট করতে পারেন
+def build_state_from_file(file_path: Path, file_hash: str, source_name: Optional[str] = None) -> Dict:
+    parts_data, global_meta = parse_all_parts(file_path)
+    if source_name:
+        global_meta["source_name"] = source_name
     return {
         "file_hash": file_hash,
-        "meta": meta,
-        "target_records": target_df.to_dict(orient="records"),
-        "actual_records": actual_df.to_dict(orient="records"),
+        "meta": global_meta,
+        "parts": parts_data,
     }
 
 
-def export_excel_bytes(meta: Dict, target_df: pd.DataFrame, actual_df: pd.DataFrame, var_df: pd.DataFrame) -> bytes:
+def export_all_parts_excel(state: Dict) -> bytes:
     import io
 
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        meta_df = pd.DataFrame([{"সংস্থা": meta.get("org", ""), "পার্ট": meta.get("part", ""), "সোর্স": meta.get("source_name", "")}])
-        meta_df.to_excel(writer, sheet_name="Meta", index=False)
-        target_df.to_excel(writer, sheet_name="Budget_Target", index=False)
-        actual_df.to_excel(writer, sheet_name="Actual_Achievement", index=False)
-        var_df.to_excel(writer, sheet_name="Variance_Summary", index=False)
-    return output.getvalue()
+    out = io.BytesIO()
+    months = state["meta"]["months"]
+    with pd.ExcelWriter(out, engine="openpyxl") as writer:
+        summary_rows = []
+        for p_name in state["meta"]["part_order"]:
+            p_obj = state["parts"][p_name]
+            t_df = pd.DataFrame(p_obj["target"])
+            a_df = pd.DataFrame(p_obj["actual"])
+            t_sum = float(t_df[months].sum().sum()) if not t_df.empty else 0.0
+            a_sum = float(a_df[months].sum().sum()) if not a_df.empty else 0.0
+            summary_rows.append({
+                "পার্ট": p_name,
+                "রো সংখ্যা": len(t_df),
+                "মোট টার্গেট": t_sum,
+                "মোট অর্জন": a_sum,
+                "ভ্যারিয়েন্স": a_sum - t_sum,
+            })
+            sheet_safe = p_name[:31].replace(":", "").replace("/", "-")
+            if not t_df.empty:
+                comp_sheet = t_df[["ক্রমিক", "কম্পোনেন্ট"]].copy()
+                comp_sheet["টার্গেট_মোট"] = t_df[months].sum(axis=1)
+                comp_sheet["অর্জন_মোট"] = a_df[months].sum(axis=1)
+                comp_sheet["ভ্যারিয়েন্স"] = comp_sheet["অর্জন_মোট"] - comp_sheet["টার্গেট_মোট"]
+                comp_sheet.to_excel(writer, sheet_name=sheet_safe, index=False)
+        pd.DataFrame(summary_rows).to_excel(writer, sheet_name="All_Parts_Summary", index=False)
+    return out.getvalue()
 
 
-def style_variance_table(df: pd.DataFrame):
-    var_cols = [c for c in df.columns if c.startswith("ভ্যারিয়েন্স (")]
+def style_variance(df: pd.DataFrame):
     num_cols = [c for c in df.columns if c not in ("ক্রমিক", "কম্পোনেন্ট", "স্ট্যাটাস")]
 
-    def _color_var(val):
+    def _color(val):
         if not isinstance(val, (int, float, np.floating)):
             return ""
         if val > 0:
@@ -129,233 +184,168 @@ def style_variance_table(df: pd.DataFrame):
             return "background-color: #fee2e2; color: #991b1b; font-weight: 600;"
         return ""
 
-    fmt = {c: "{:,.0f}" for c in num_cols}
-    styler = df.style.format(fmt, na_rep="-")
-    if var_cols:
-        styler = styler.map(_color_var, subset=var_cols)
+    styler = df.style.format({c: "{:,.0f}" for c in num_cols}, na_rep="-")
+    if "ভ্যারিয়েন্স (৳)" in df.columns:
+        styler = styler.map(_color, subset=["ভ্যারিয়েন্স (৳)"])
     return styler
 
 
-# --- মোবাইল-বান্ধব CSS ---
-st.markdown(
-    """
-    <style>
-        .block-container { padding-top: 1.2rem; padding-bottom: 2rem; }
-        div[data-testid="stMetric"] {
-            background: #f8fafc;
-            border: 1px solid #e2e8f0;
-            border-radius: 10px;
-            padding: 10px 14px;
-        }
-        @media (max-width: 768px) {
-            .stDataFrame { font-size: 12px; }
-        }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-# --- স্টেট ইনিশিয়ালাইজেশন (ফাইল আপলোড করলে ডিলিট হবে না) ---
+# --- স্টেট লোড ও আপলোড ব্যাকআপ ---
 state = load_state()
 
 with st.expander("📁 ফাইল আপলোড ও পারসিস্টেন্ট ব্যাকআপ", expanded=(state is None)):
-    uploaded = st.file_uploader(
-        "নতুন Excel ফাইল আপলোড করুন (.xlsx) — সেভ হলে রিলোডেও থাকবে",
-        type=["xlsx"],
-        key="budget_uploader",
-    )
-    col_u1, col_u2, col_u3 = st.columns([1, 1, 2])
-    with col_u1:
-        reset_to_uploaded = st.button("🔄 মূল আপলোড/ফাইল থেকে রিসেট")
-    with col_u2:
-        clear_saved = st.button("🗑️ সেভড ডেটা মুছুন")
-
-    if uploaded is not None:
-        raw_bytes = uploaded.getvalue()
-        up_hash = _file_sha256(raw_bytes)
-        if state is None or state.get("file_hash") != up_hash:
-            UPLOAD_BACKUP_FILE.write_bytes(raw_bytes)
-            state = build_initial_state(UPLOAD_BACKUP_FILE, up_hash)
-            state["meta"]["source_name"] = uploaded.name
-            save_state(state)
-            st.success(f"'{uploaded.name}' সফলভাবে সংরক্ষিত হয়েছে (ডিস্ক ব্যাকআপে সেভড)।")
-
-    if clear_saved:
-        if STATE_FILE.exists():
-            STATE_FILE.unlink()
-        if UPLOAD_BACKUP_FILE.exists():
-            UPLOAD_BACKUP_FILE.unlink()
-        st.session_state.clear()
-        st.warning("সেভড ডেটা মুছে ফেলা হয়েছে। পৃষ্ঠা রিফ্রেশ করুন।")
-        st.stop()
-
-    if state is None:
-        source_path = UPLOAD_BACKUP_FILE if UPLOAD_BACKUP_FILE.exists() else DEFAULT_FILE
-        if source_path.exists():
-            src_hash = _file_sha256(source_path.read_bytes())
-            state = build_initial_state(source_path, src_hash)
-            save_state(state)
-        else:
-            st.error("কোনো Excel ফাইল পাওয়া যায়নি। অনুগ্রহ করে `Khulshi Budget Dashboard.xlsx` আপলোড করুন।")
+    uploaded = st.file_uploader("Excel ফাইল আপলোড করুন (.xlsx)", type=["xlsx"], key="multi_uploader")
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("🔄 মূল ফাইল থেকে সব পার্ট রিসেট"):
+            src = UPLOAD_BACKUP_FILE if UPLOAD_BACKUP_FILE.exists() else DEFAULT_FILE
+            if src.exists():
+                state = build_state_from_file(src, _file_sha256(src.read_bytes()), src.name)
+                save_state(state)
+                st.rerun()
+    with c2:
+        if st.button("🗑️ সেভড ডেটা মুছুন"):
+            for f in (STATE_FILE, UPLOAD_BACKUP_FILE):
+                if f.exists():
+                    f.unlink()
+            st.session_state.clear()
+            st.warning("সেভড ডেটা মুছে গেছে। রিফ্রেশ করুন।")
             st.stop()
 
-    if reset_to_uploaded:
-        source_path = UPLOAD_BACKUP_FILE if UPLOAD_BACKUP_FILE.exists() else DEFAULT_FILE
-        if source_path.exists():
-            src_hash = _file_sha256(source_path.read_bytes())
-            state = build_initial_state(source_path, src_hash)
+    if uploaded is not None:
+        raw = uploaded.getvalue()
+        h = _file_sha256(raw)
+        if state is None or state.get("file_hash") != h:
+            UPLOAD_BACKUP_FILE.write_bytes(raw)
+            state = build_state_from_file(UPLOAD_BACKUP_FILE, h, uploaded.name)
             save_state(state)
-            st.rerun()
+            st.success(f"'{uploaded.name}'-এর সব পার্ট সংরক্ষিত হয়েছে!")
+
+    if state is None:
+        src = UPLOAD_BACKUP_FILE if UPLOAD_BACKUP_FILE.exists() else DEFAULT_FILE
+        if src.exists():
+            state = build_state_from_file(src, _file_sha256(src.read_bytes()), src.name)
+            save_state(state)
+        else:
+            st.error("ফাইল পাওয়া যায়নি। `Khulshi Budget Dashboard.xlsx` আপলোড করুন।")
+            st.stop()
 
 meta = state["meta"]
-target_df = pd.DataFrame(state["target_records"])
-actual_df = pd.DataFrame(state["actual_records"])
-months: List[str] = meta.get("months", MONTH_COLS_DEFAULT)
+months: List[str] = meta["months"]
+part_order: List[str] = meta["part_order"]
 
-# --- হেডার ---
-st.title("📊 খুলসি বাজেট ড্যাশবোর্ড — ডায়নামিক এডিটর")
-st.caption(f"{meta.get('org', '')} | {meta.get('part', '')} | সোর্স: `{meta.get('source_name', '')}`")
+st.title("📊 খুলসি বাজেট ড্যাশবোর্ড — ৯ পার্ট ড্রপডাউন")
+st.caption(f"{meta['org']} | সোর্স: `{meta['source_name']}`")
 
-# --- ফিল্টার ও ভিউ কন্ট্রোল (মোবাইল ও ডেস্কটপ) ---
-f1, f2, f3 = st.columns([2, 2, 1.5])
+# --- মূল পার্ট ড্রপডাউন ---
+selected_part = st.selectbox(
+    "পার্ট নির্বাচন করুন (Dropdown):",
+    options=part_order,
+    index=part_order.index("২. খুলসি অঞ্চল (সমন্বিত আয়-ব্যয়)") if "২. খুলসি অঞ্চল (সমন্বিত আয়-ব্যয়)" in part_order else 0,
+)
+
+p_obj = state["parts"][selected_part]
+p_meta = p_obj["meta"]
+target_df = pd.DataFrame(p_obj["target"])
+actual_df = pd.DataFrame(p_obj["actual"])
+
+st.info(f"**{p_meta.get('title', selected_part)}** — বিষয়: *{p_meta.get('topic', '-')}* | রো সংখ্যা: **{len(target_df)}**")
+
+if target_df.empty:
+    st.warning("এই পার্টে (`৯. STD সঞ্চয় আমানত`) মূল ফাইলে কোনো ডেটা নেই। নিচে চাইলে নতুন সারি যোগ করে শুরু করতে পারেন।")
+    if st.button("➕ ১টি খালি সারি যোগ করুন"):
+        new_row = {"ক্রমিক": 1, "কম্পোনেন্ট": "STD সঞ্চয় আমানত", "জুন '২৫ (প্রকৃত)": 0.0, **{m: 0.0 for m in months}}
+        p_obj["target"] = [new_row]
+        p_obj["actual"] = [new_row]
+        save_state(state)
+        st.rerun()
+    st.stop()
+
+# --- ফিল্টার ---
+f1, f2, f3 = st.columns([2.5, 2, 1.5])
 with f1:
-    selected_months = st.multiselect(
-        "মাস নির্বাচন করুন (তুলনা ও KPI-এর জন্য)",
-        options=months,
-        default=months[:11] if len(months) >= 11 else months,
-    )
+    sel_months = st.multiselect("মাস নির্বাচন করুন", options=months, default=months[:11] if len(months) >= 11 else months)
 with f2:
-    search_q = st.text_input("কম্পোনেন্ট খুঁজুন", placeholder="যেমন: বেতন, সার্ভিস চার্জ, সঞ্চয়...")
+    q = st.text_input("কম্পোনেন্ট খুঁজুন", placeholder="নাম লিখে খুঁজুন...")
 with f3:
     hide_zero = st.checkbox("শূন্য সারি লুকান", value=False)
 
-if not selected_months:
-    selected_months = months
+if not sel_months:
+    sel_months = months
 
-# --- KPI হিসাব ---
-def _sum_rows(df: pd.DataFrame, row_indices: List[int], cols: List[str]) -> float:
-    sub = df[df["ক্রমিক"].isin(row_indices)]
-    return float(sub[cols].sum().sum()) if not sub.empty else 0.0
-
-income_ids = [1, 2, 3]
-expense_ids = list(range(4, 47))
-
-t_income = _sum_rows(target_df, income_ids, selected_months)
-a_income = _sum_rows(actual_df, income_ids, selected_months)
-t_expense = _sum_rows(target_df, expense_ids, selected_months)
-a_expense = _sum_rows(actual_df, expense_ids, selected_months)
-
-t_surplus = t_income - t_expense
-a_surplus = a_income - a_expense
-surplus_var = a_surplus - t_surplus
-
-k1, k2, k3, k4 = st.columns(4)
-k1.metric("টার্গেট আয়", f"৳{t_income/1e7:,.2f} Cr", f"অর্জন: ৳{a_income/1e7:,.2f} Cr")
-k2.metric("টার্গেট ব্যয়", f"৳{t_expense/1e7:,.2f} Cr", f"অর্জন: ৳{a_expense/1e7:,.2f} Cr")
-k3.metric("টার্গেট উদ্বৃত্ত", f"৳{t_surplus/1e7:,.2f} Cr", f"অর্জন: ৳{a_surplus/1e7:,.2f} Cr")
-k4.metric("উদ্বৃত্ত ভ্যারিয়েন্স", f"৳{surplus_var/1e7:,.2f} Cr", f"{(surplus_var/abs(t_surplus)*100) if t_surplus else 0:+.1f}%")
-
-# --- ট্যাবসমূহ ---
-tab_edit_target, tab_edit_actual, tab_compare, tab_export = st.tabs([
-    "✏️ বাজেট টার্গেট এডিট",
-    "🎯 অর্জন (Actual) এডিট",
-    "📋 তুলনা ও ভ্যারিয়েন্স",
-    "💾 ডাউনলোড ও ব্যাকআপ",
-])
-
-editable_cols = ["ক্রমিক", "কম্পোনেন্ট", "জুন '২৫ (প্রকৃত)"] + months
-
-def _filter_df(df: pd.DataFrame) -> pd.DataFrame:
+def _filter(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
-    if search_q.strip():
-        out = out[out["কম্পোনেন্ট"].str.contains(search_q.strip(), case=False, na=False)]
+    if q.strip():
+        out = out[out["কম্পোনেন্ট"].str.contains(q.strip(), case=False, na=False)]
     if hide_zero:
-        num_cols = [c for c in months if c in out.columns]
-        out = out[out[num_cols].abs().sum(axis=1) > 0]
+        out = out[out[months].abs().sum(axis=1) > 0]
     return out
 
-with tab_edit_target:
-    st.info("কম্পিউটার বা মোবাইলের যেকোনো সেলে টার্গেট বসিয়ে নিচের **'টার্গেট সেভ করুন'** বাটনে চাপ দিন।")
-    view_t = _filter_df(target_df)[editable_cols]
-    edited_t = st.data_editor(
-        view_t,
+t_total = float(target_df[sel_months].sum().sum())
+a_total = float(actual_df[sel_months].sum().sum())
+var_total = a_total - t_total
+
+k1, k2, k3 = st.columns(3)
+k1.metric("নির্বাচিত মোট টার্গেট", f"৳{t_total/1e7:,.2f} Cr")
+k2.metric("নির্বাচিত মোট অর্জন", f"৳{a_total/1e7:,.2f} Cr")
+k3.metric("ভ্যারিয়েন্স (অর্জন - টার্গেট)", f"৳{var_total/1e7:,.2f} Cr", f"{(var_total/abs(t_total)*100) if t_total else 0:+.1f}%")
+
+tab1, tab2, tab3, tab4 = st.tabs(["✏️ টার্গেট এডিট", "🎯 অর্জন এডিট", "📋 তুলনা ও ভ্যারিয়েন্স", "💾 সব পার্ট এক্সপোর্ট"])
+cols = ["ক্রমিক", "কম্পোনেন্ট", "জুন '২৫ (প্রকৃত)"] + months
+
+with tab1:
+    ed_t = st.data_editor(
+        _filter(target_df)[cols],
         use_container_width=True,
-        num_rows="fixed",
         disabled=["ক্রমিক", "কম্পোনেন্ট"],
-        key="editor_target",
-        height=520,
+        key=f"ed_t_{selected_part}",
+        height=500,
     )
-    if st.button("💾 বাজেট টার্গেট সেভ করুন", type="primary"):
-        merged_t = target_df.set_index("ক্রমিক")
-        merged_t.update(edited_t.set_index("ক্রমিক"))
-        target_df = merged_t.reset_index()
-        state["target_records"] = target_df.to_dict(orient="records")
+    if st.button("💾 এই পার্টের টার্গেট সেভ করুন", type="primary"):
+        m = target_df.set_index("ক্রমিক")
+        m.update(ed_t.set_index("ক্রমিক"))
+        p_obj["target"] = m.reset_index().to_dict(orient="records")
         save_state(state)
-        st.success("বাজেট টার্গেট সংরক্ষিত হয়েছে!")
+        st.success(f"'{selected_part}'-এর টার্গেট সেভ হয়েছে!")
         st.rerun()
 
-with tab_edit_actual:
-    st.info("মাসিক প্রকৃত অর্জন (Actual) এডিট করুন। ফাইল আপলোড বা পেজ রিলোডের পরও এটি মুছে যাবে না।")
-    view_a = _filter_df(actual_df)[editable_cols]
-    edited_a = st.data_editor(
-        view_a,
+with tab2:
+    ed_a = st.data_editor(
+        _filter(actual_df)[cols],
         use_container_width=True,
-        num_rows="fixed",
         disabled=["ক্রমিক", "কম্পোনেন্ট"],
-        key="editor_actual",
-        height=520,
+        key=f"ed_a_{selected_part}",
+        height=500,
     )
-    if st.button("💾 অর্জন (Actual) সেভ করুন", type="primary"):
-        merged_a = actual_df.set_index("ক্রমিক")
-        merged_a.update(edited_a.set_index("ক্রমিক"))
-        actual_df = merged_a.reset_index()
-        state["actual_records"] = actual_df.to_dict(orient="records")
+    if st.button("💾 এই পার্টের অর্জন সেভ করুন", type="primary"):
+        m = actual_df.set_index("ক্রমিক")
+        m.update(ed_a.set_index("ক্রমিক"))
+        p_obj["actual"] = m.reset_index().to_dict(orient="records")
         save_state(state)
-        st.success("অর্জন (Actual) সংরক্ষিত হয়েছে!")
+        st.success(f"'{selected_part}'-এর অর্জন সেভ হয়েছে!")
         st.rerun()
 
-with tab_compare:
-    base_comp = _filter_df(target_df)[["ক্রমিক", "কম্পোনেন্ট"]].copy()
-    t_sub = target_df.set_index("ক্রমিক")[selected_months].sum(axis=1)
-    a_sub = actual_df.set_index("ক্রমিক")[selected_months].sum(axis=1)
-
-    comp_df = pd.DataFrame({
-        "ক্রমিক": base_comp["ক্রমিক"],
-        "কম্পোনেন্ট": base_comp["কম্পোনেন্ট"],
-        "নির্বাচিত টার্গেট": base_comp["ক্রমিক"].map(t_sub).fillna(0.0),
-        "নির্বাচিত অর্জন": base_comp["ক্রমিক"].map(a_sub).fillna(0.0),
+with tab3:
+    base = _filter(target_df)[["ক্রমিক", "কম্পোনেন্ট"]].copy()
+    t_map = target_df.set_index("ক্রমিক")[sel_months].sum(axis=1)
+    a_map = actual_df.set_index("ক্রমিক")[sel_months].sum(axis=1)
+    comp = pd.DataFrame({
+        "ক্রমিক": base["ক্রমিক"],
+        "কম্পোনেন্ট": base["কম্পোনেন্ট"],
+        "টার্গেট": base["ক্রমিক"].map(t_map).fillna(0.0),
+        "অর্জন": base["ক্রমিক"].map(a_map).fillna(0.0),
     })
-    comp_df["ভ্যারিয়েন্স (৳)"] = comp_df["নির্বাচিত অর্জন"] - comp_df["নির্বাচিত টার্গেট"]
-    comp_df["অর্জন %"] = np.where(
-        comp_df["নির্বাচিত টার্গেট"] != 0,
-        (comp_df["নির্বাচিত অর্জন"] / comp_df["নির্বাচিত টার্গেট"]) * 100.0,
-        0.0,
-    )
-    comp_df["স্ট্যাটাস"] = np.where(
-        comp_df["ভ্যারিয়েন্স (৳)"] > 0, "🟢 পজিটিভ",
-        np.where(comp_df["ভ্যারিয়েন্স (৳)"] < 0, "🔴 নেগেটিভ", "⚪ সমান")
-    )
+    comp["ভ্যারিয়েন্স (৳)"] = comp["অর্জন"] - comp["টার্গেট"]
+    comp["অর্জন %"] = np.where(comp["টার্গেট"] != 0, comp["অর্জন"] / comp["টার্গেট"] * 100.0, 0.0)
+    comp["স্ট্যাটাস"] = np.where(comp["ভ্যারিয়েন্স (৳)"] > 0, "🟢 পজিটিভ", np.where(comp["ভ্যারিয়েন্স (৳)"] < 0, "🔴 নেগেটিভ", "⚪ সমান"))
+    st.dataframe(style_variance(comp), use_container_width=True, height=520)
 
-    st.dataframe(style_variance_table(comp_df), use_container_width=True, height=540)
-
-with tab_export:
-    st.write("এডিট করা টার্গেট, অর্জন ও ভ্যারিয়েন্স সারসংক্ষেপ একসাথে Excel ফাইলে নামিয়ে নিন।")
-    base_exp = target_df[["ক্রমিক", "কম্পোনেন্ট"]].copy()
-    t_all = target_df.set_index("ক্রমিক")[months].sum(axis=1)
-    a_all = actual_df.set_index("ক্রমিক")[months].sum(axis=1)
-    var_export = pd.DataFrame({
-        "ক্রমিক": base_exp["ক্রমিক"],
-        "কম্পোনেন্ট": base_exp["কম্পোনেন্ট"],
-        "বার্ষিক_টার্গেট": base_exp["ক্রমিক"].map(t_all).fillna(0.0),
-        "বার্ষিক_অর্জন": base_exp["ক্রমিক"].map(a_all).fillna(0.0),
-    })
-    var_export["ভ্যারিয়েন্স"] = var_export["বার্ষিক_অর্জন"] - var_export["বার্ষিক_টার্গেট"]
-
-    xlsx_bytes = export_excel_bytes(meta, target_df, actual_df, var_export)
+with tab4:
+    st.write("সব পার্টের সামারি ও আপডেটেড টার্গেট/অর্জন একসাথে Excel-এ নামান।")
     st.download_button(
-        label="⬇️ আপডেটেড Excel ডাউনলোড (.xlsx)",
-        data=xlsx_bytes,
-        file_name="Khulshi_Budget_Updated.xlsx",
+        "⬇️ সব পার্টের আপডেটেড Excel (.xlsx)",
+        data=export_all_parts_excel(state),
+        file_name="Khulshi_All_Parts_Updated.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
     )

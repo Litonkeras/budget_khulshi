@@ -22,6 +22,7 @@ STATE_FILE = STORAGE_DIR / "multi_part_budget.json"
 UPLOAD_BACKUP_FILE = STORAGE_DIR / "uploaded_source.xlsx"
 DEFAULT_FILE = Path("Khulshi Budget Dashboard.xlsx")
 
+JUNE_COL = "জুন '২৫ (প্রকৃত)"
 MONTH_COLS_DEFAULT = [
     "জুলাই '২৫", "আগস্ট '২৫", "সেপ্টেম্বর '২৫", "অক্টোবর '২৫",
     "নভেম্বর '২৫", "ডিসেম্বর '২৫", "জানুয়ারি '২৬", "ফেব্রুয়ারি '২৬",
@@ -44,25 +45,71 @@ def _load_state() -> Optional[Dict]:
     if not STATE_FILE.exists():
         return None
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or "parts" not in data or "meta" not in data:
+            return None
+        return data
     except Exception:
         return None
+
+
+def _normalize_part_df(records: List[Dict], months: List[str]) -> pd.DataFrame:
+    """পুরোনো বা অসম্পূর্ণ JSON ক্যাশ থাকলেও KeyError ছাড়া স্ট্যান্ডার্ড DataFrame ফিরিয়ে দেয়।"""
+    num_cols = [JUNE_COL] + months
+    cols = ["_row_id", "ক্রমিক", "কম্পোনেন্ট"] + num_cols
+
+    df = pd.DataFrame(records) if records else pd.DataFrame(columns=cols)
+
+    if "_row_id" not in df.columns:
+        df.insert(0, "_row_id", range(1, len(df) + 1))
+    else:
+        df["_row_id"] = pd.to_numeric(df["_row_id"], errors="coerce")
+        missing_mask = df["_row_id"].isna()
+        if missing_mask.any():
+            df.loc[missing_mask, "_row_id"] = range(1, int(missing_mask.sum()) + 1)
+        df["_row_id"] = df["_row_id"].astype(int)
+
+    if "ক্রমিক" not in df.columns:
+        df["ক্রমিক"] = range(1, len(df) + 1)
+
+    if "কম্পোনেন্ট" not in df.columns:
+        df["কম্পোনেন্ট"] = [f"Row {i}" for i in range(1, len(df) + 1)]
+    else:
+        df["কম্পোনেন্ট"] = df["কম্পোনেন্ট"].fillna("").astype(str)
+
+    for col in num_cols:
+        if col not in df.columns:
+            df[col] = 0.0
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+
+    return df[cols].copy()
+
+
+def _safe_sum(df: pd.DataFrame, cols: List[str]) -> float:
+    valid_cols = [c for c in cols if c in df.columns]
+    if df.empty or not valid_cols:
+        return 0.0
+    return float(df[valid_cols].apply(pd.to_numeric, errors="coerce").fillna(0.0).sum().sum())
 
 
 def parse_all_parts(file_path: Path) -> Tuple[Dict[str, Dict], Dict]:
     wb = openpyxl.load_workbook(file_path, data_only=True)
 
     org_title = "সোসাইটি ফর ডেভেলপমেন্ট ইনিশিয়েটিভস (এসডিআই)"
-    month_labels = MONTH_COLS_DEFAULT
+    month_labels = list(MONTH_COLS_DEFAULT)
 
     if "Dashboard" in wb.sheetnames:
         ws_d = wb["Dashboard"]
         org_title = ws_d.cell(1, 1).value or org_title
         headers = [ws_d.cell(11, c).value for c in range(4, 16)]
-        month_labels = [
-            str(h).strip() if h else MONTH_COLS_DEFAULT[i]
-            for i, h in enumerate(headers)
-        ]
+        parsed_months = [str(h).strip() for h in headers if h is not None and str(h).strip() != ""]
+        if len(parsed_months) == 12:
+            month_labels = parsed_months
+        else:
+            month_labels = [
+                str(h).strip() if h else MONTH_COLS_DEFAULT[i]
+                for i, h in enumerate(headers)
+            ]
 
     lists_df = pd.read_excel(file_path, sheet_name="Lists") if "Lists" in wb.sheetnames else pd.DataFrame()
     parts_df = pd.read_excel(file_path, sheet_name="Parts_Data") if "Parts_Data" in wb.sheetnames else pd.DataFrame()
@@ -115,18 +162,17 @@ def parse_all_parts(file_path: Path) -> Tuple[Dict[str, Dict], Dict]:
                     "_row_id": idx,
                     "ক্রমিক": seq,
                     "কম্পোনেন্ট": comp_name,
-                    "জুন '২৫ (প্রকৃত)": june25,
+                    JUNE_COL: june25,
                 }
                 for i, m_label in enumerate(month_labels):
                     rec[m_label] = m_vals[i] if i < len(m_vals) else 0.0
                 records.append(rec)
 
-        cols = ["_row_id", "ক্রমিক", "কম্পোনেন্ট", "জুন '২৫ (প্রকৃত)"] + month_labels
-        df = pd.DataFrame(records, columns=cols) if records else pd.DataFrame(columns=cols)
+        norm_df = _normalize_part_df(records, month_labels)
         parts_data[p_name] = {
             "meta": part_meta.get(p_name, {"title": p_name, "topic": "", "expected_rows": 0, "sheet_ref": ""}),
-            "target": df.to_dict(orient="records"),
-            "actual": df.to_dict(orient="records"),
+            "target": norm_df.to_dict(orient="records"),
+            "actual": norm_df.to_dict(orient="records"),
         }
 
     global_meta = {
@@ -156,7 +202,7 @@ def apply_editor_updates(base_df: pd.DataFrame, edited_df: pd.DataFrame, numeric
     for rid, row in ed_indexed.iterrows():
         if rid in updated.index:
             for col in numeric_cols:
-                if col in updated.columns:
+                if col in updated.columns and col in ed_indexed.columns:
                     updated.at[rid, col] = float(pd.to_numeric(row[col], errors="coerce") or 0.0)
     return updated.reset_index()
 
@@ -181,15 +227,15 @@ def style_variance(df: pd.DataFrame):
 
 def export_all_parts_excel(state: Dict) -> bytes:
     out = io.BytesIO()
-    months = state["meta"]["months"]
+    months = state["meta"].get("months", MONTH_COLS_DEFAULT)
     with pd.ExcelWriter(out, engine="openpyxl") as writer:
         summary_rows = []
-        for p_name in state["meta"]["part_order"]:
-            p_obj = state["parts"][p_name]
-            t_df = pd.DataFrame(p_obj["target"])
-            a_df = pd.DataFrame(p_obj["actual"])
-            t_sum = float(t_df[months].sum().sum()) if not t_df.empty else 0.0
-            a_sum = float(a_df[months].sum().sum()) if not a_df.empty else 0.0
+        for p_name in state["meta"].get("part_order", []):
+            p_obj = state["parts"].get(p_name, {})
+            t_df = _normalize_part_df(p_obj.get("target", []), months)
+            a_df = _normalize_part_df(p_obj.get("actual", []), months)
+            t_sum = _safe_sum(t_df, months)
+            a_sum = _safe_sum(a_df, months)
             summary_rows.append({
                 "পার্ট": p_name,
                 "রো সংখ্যা": len(t_df),
@@ -202,7 +248,8 @@ def export_all_parts_excel(state: Dict) -> bytes:
                 comp["টার্গেট_মোট"] = t_df[months].sum(axis=1)
                 comp["অর্জন_মোট"] = a_df[months].sum(axis=1)
                 comp["ভ্যারিয়েন্স"] = comp["অর্জন_মোট"] - comp["টার্গেট_মোট"]
-                comp.to_excel(writer, sheet_name=p_name[:31].replace(":", "").replace("/", "-"), index=False)
+                sheet_safe = p_name[:31].replace(":", "").replace("/", "-").replace("\\", "-")
+                comp.to_excel(writer, sheet_name=sheet_safe, index=False)
         pd.DataFrame(summary_rows).to_excel(writer, sheet_name="All_Parts_Summary", index=False)
     return out.getvalue()
 
@@ -264,25 +311,30 @@ with st.expander("📁 ফাইল আপলোড ও পারসিস্ট
             st.error("ফাইল পাওয়া যায়নি। `Khulshi Budget Dashboard.xlsx` আপলোড করুন।")
             st.stop()
 
-meta = state["meta"]
-months: List[str] = meta["months"]
-part_order: List[str] = meta["part_order"]
+meta = state.get("meta", {})
+months: List[str] = meta.get("months") or list(MONTH_COLS_DEFAULT)
+part_order: List[str] = meta.get("part_order") or list(state.get("parts", {}).keys())
+
+if not part_order:
+    st.error("কোনো পার্ট পাওয়া যায়নি। সঠিক Excel ফাইল আপলোড করুন।")
+    st.stop()
 
 st.title("📊 খুলসি বাজেট ড্যাশবোর্ড")
-st.caption(f"{meta['org']} | সোর্স: `{meta['source_name']}`")
+st.caption(f"{meta.get('org', '')} | সোর্স: `{meta.get('source_name', '')}`")
 
 # --- ড্রপডাউন (৯টি পার্ট) ---
-default_idx = (
-    part_order.index("২. খুলসি অঞ্চল (সমন্বিত আয়-ব্যয়)")
-    if "২. খুলসি অঞ্চল (সমন্বিত আয়-ব্যয়)" in part_order
-    else 0
-)
+default_part = "২. খুলসি অঞ্চল (সমন্বিত আয়-ব্যয়)"
+default_idx = part_order.index(default_part) if default_part in part_order else 0
 selected_part = st.selectbox("পার্ট নির্বাচন করুন (Dropdown):", options=part_order, index=default_idx)
 
-p_obj = state["parts"][selected_part]
-p_meta = p_obj["meta"]
-target_df = pd.DataFrame(p_obj["target"])
-actual_df = pd.DataFrame(p_obj["actual"])
+p_obj = state["parts"].setdefault(
+    selected_part,
+    {"meta": {"title": selected_part, "topic": "", "expected_rows": 0, "sheet_ref": ""}, "target": [], "actual": []},
+)
+p_meta = p_obj.get("meta", {})
+
+target_df = _normalize_part_df(p_obj.get("target", []), months)
+actual_df = _normalize_part_df(p_obj.get("actual", []), months)
 
 st.info(
     f"**{p_meta.get('title', selected_part)}** | বিষয়: *{p_meta.get('topic', '-')}* | রো: **{len(target_df)}**"
@@ -291,7 +343,7 @@ st.info(
 if target_df.empty:
     st.warning("এই পার্টে মূল ফাইলে কোনো ডেটা নেই। চাইলে নতুন সারি যোগ করে শুরু করতে পারেন।")
     if st.button("➕ ১টি খালি সারি যোগ করুন"):
-        row = {"_row_id": 1, "ক্রমিক": 1, "কম্পোনেন্ট": "STD সঞ্চয় আমানত", "জুন '২৫ (প্রকৃত)": 0.0, **{m: 0.0 for m in months}}
+        row = {"_row_id": 1, "ক্রমিক": 1, "কম্পোনেন্ট": "STD সঞ্চয় আমানত", JUNE_COL: 0.0, **{m: 0.0 for m in months}}
         p_obj["target"] = [row]
         p_obj["actual"] = [row]
         _save_state(state)
@@ -301,26 +353,33 @@ if target_df.empty:
 # --- ফিল্টার ---
 f1, f2, f3 = st.columns([2.5, 2, 1.5])
 with f1:
-    sel_months = st.multiselect("মাস নির্বাচন করুন", options=months, default=months[:11] if len(months) >= 11 else months)
+    sel_months = st.multiselect(
+        "মাস নির্বাচন করুন",
+        options=months,
+        default=months[:11] if len(months) >= 11 else months,
+    )
 with f2:
     search_q = st.text_input("কম্পোনেন্ট খুঁজুন", placeholder="নাম লিখে খুঁজুন...")
 with f3:
     hide_zero = st.checkbox("শূন্য সারি লুকান", value=False)
 
+sel_months = [m for m in (sel_months or months) if m in target_df.columns]
 if not sel_months:
-    sel_months = months
+    sel_months = [m for m in months if m in target_df.columns]
 
 def _filter_df(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     if search_q.strip():
         out = out[out["কম্পোনেন্ট"].str.contains(search_q.strip(), case=False, na=False)]
     if hide_zero:
-        out = out[out[months].abs().sum(axis=1) > 0]
+        valid_m = [m for m in months if m in out.columns]
+        if valid_m:
+            out = out[out[valid_m].abs().sum(axis=1) > 0]
     return out
 
 # --- KPI ---
-t_total = float(target_df[sel_months].sum().sum())
-a_total = float(actual_df[sel_months].sum().sum())
+t_total = _safe_sum(target_df, sel_months)
+a_total = _safe_sum(actual_df, sel_months)
 var_total = a_total - t_total
 
 k1, k2, k3 = st.columns(3)
@@ -329,8 +388,8 @@ k2.metric("নির্বাচিত মোট অর্জন", f"৳{a_total
 k3.metric("ভ্যারিয়েন্স (অর্জন - টার্গেট)", f"৳{var_total/1e7:,.2f} Cr", f"{(var_total/abs(t_total)*100) if t_total else 0:+.1f}%")
 
 # --- ট্যাবসমূহ ---
-numeric_cols = ["জুন '২৫ (প্রকৃত)"] + months
-editor_cols = ["_row_id", "ক্রমিক", "কম্পোনেন্ট"] + numeric_cols
+numeric_cols = [c for c in ([JUNE_COL] + months) if c in target_df.columns]
+editor_cols = [c for c in (["_row_id", "ক্রমিক", "কম্পোনেন্ট"] + numeric_cols) if c in target_df.columns]
 
 tab_t, tab_a, tab_cmp, tab_all, tab_exp = st.tabs([
     "✏️ টার্গেট এডিট",
@@ -341,10 +400,11 @@ tab_t, tab_a, tab_cmp, tab_all, tab_exp = st.tabs([
 ])
 
 with tab_t:
+    filtered_t = _filter_df(target_df)[editor_cols]
     ed_t = st.data_editor(
-        _filter_df(target_df)[editor_cols],
+        filtered_t,
         use_container_width=True,
-        disabled=["_row_id", "ক্রমিক", "কম্পোনেন্ট"],
+        disabled=[c for c in ["_row_id", "ক্রমিক", "কম্পোনেন্ট"] if c in editor_cols],
         column_config={"_row_id": st.column_config.NumberColumn("ID", width="small")},
         key=f"ed_t_{selected_part}",
         height=490,
@@ -365,10 +425,11 @@ with tab_t:
             st.rerun()
 
 with tab_a:
+    filtered_a = _filter_df(actual_df)[editor_cols]
     ed_a = st.data_editor(
-        _filter_df(actual_df)[editor_cols],
+        filtered_a,
         use_container_width=True,
-        disabled=["_row_id", "ক্রমিক", "কম্পোনেন্ট"],
+        disabled=[c for c in ["_row_id", "ক্রমিক", "কম্পোনেন্ট"] if c in editor_cols],
         column_config={"_row_id": st.column_config.NumberColumn("ID", width="small")},
         key=f"ed_a_{selected_part}",
         height=490,
@@ -381,8 +442,8 @@ with tab_a:
         st.rerun()
 
 with tab_cmp:
-    cur_t = pd.DataFrame(state["parts"][selected_part]["target"])
-    cur_a = pd.DataFrame(state["parts"][selected_part]["actual"])
+    cur_t = _normalize_part_df(state["parts"][selected_part].get("target", []), months)
+    cur_a = _normalize_part_df(state["parts"][selected_part].get("actual", []), months)
     idx = _filter_df(cur_t).index
 
     comp = pd.DataFrame({
@@ -402,11 +463,11 @@ with tab_cmp:
 with tab_all:
     rows = []
     for p_name in part_order:
-        obj = state["parts"][p_name]
-        t_d = pd.DataFrame(obj["target"])
-        a_d = pd.DataFrame(obj["actual"])
-        t_v = float(t_d[sel_months].sum().sum()) if not t_d.empty else 0.0
-        a_v = float(a_d[sel_months].sum().sum()) if not a_d.empty else 0.0
+        obj = state["parts"].get(p_name, {})
+        t_d = _normalize_part_df(obj.get("target", []), months)
+        a_d = _normalize_part_df(obj.get("actual", []), months)
+        t_v = _safe_sum(t_d, sel_months)
+        a_v = _safe_sum(a_d, sel_months)
         rows.append({
             "পার্ট": p_name,
             "রো": len(t_d),

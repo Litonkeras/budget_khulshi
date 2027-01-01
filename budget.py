@@ -47,6 +47,8 @@ st.markdown(
 # ---------------------------------------------------------
 # ২. ধ্রুবক ও স্থায়ী স্টোরেজ কনফিগারেশন
 # ---------------------------------------------------------
+REGION_OPTION = "খুলশী অঞ্চল (সকল শাখা)"
+
 DATA_DIR = "saved_khulshi_data"
 os.makedirs(DATA_DIR, exist_ok=True)
 
@@ -193,7 +195,6 @@ def delete_all_data():
             os.remove(path)
 
 def aggregate_branch_monthly_to_region(ai_df: pd.DataFrame, bma_df: pd.DataFrame) -> pd.DataFrame:
-    """শাখাগুলোর মাসিক অর্জন থেকে যে KPI গুলো শাখায় আছে সেগুলোর আঞ্চলিক যোগফল আপডেট করে।"""
     updated_ai = ai_df.copy()
     for idx, row in updated_ai.iterrows():
         kpi_name = str(row["KPI"])
@@ -211,6 +212,12 @@ def aggregate_branch_monthly_to_region(ai_df: pd.DataFrame, bma_df: pd.DataFrame
                 updated_ai.loc[idx, m] = vals.max() if is_stock_kpi(matched_key) else vals.sum()
     return updated_ai
 
+def summarize_values(vals: list[float], kpi_name: str) -> float:
+    if is_stock_kpi(kpi_name):
+        nz = [v for v in vals if v != 0]
+        return nz[-1] if nz else 0.0
+    return sum(vals)
+
 def calculate_summary(bva_df, mt_df, ai_df) -> pd.DataFrame:
     rows = []
     for i in range(len(mt_df)):
@@ -221,14 +228,8 @@ def calculate_summary(bva_df, mt_df, ai_df) -> pd.DataFrame:
         t_vals = [float(mt_df.loc[i, m]) for m in MONTH_COLS]
         a_vals = [float(ai_df.loc[i, m]) for m in MONTH_COLS]
 
-        if is_stock_kpi(kpi):
-            t_nz = [v for v in t_vals if v != 0]
-            a_nz = [v for v in a_vals if v != 0]
-            annual_target = t_nz[-1] if t_nz else 0.0
-            total_achieved = a_nz[-1] if a_nz else 0.0
-        else:
-            annual_target = sum(t_vals)
-            total_achieved = sum(a_vals)
+        annual_target = summarize_values(t_vals, kpi)
+        total_achieved = summarize_values(a_vals, kpi)
 
         ach_pct = (total_achieved / annual_target * 100) if annual_target != 0 else 0.0
         target_growth = ((annual_target - base_val) / base_val * 100) if base_val != 0 else 0.0
@@ -262,16 +263,10 @@ def calculate_range_summary(mt_df, ai_df, selected_months: list[str]) -> pd.Data
         t_vals = [float(mt_df.loc[i, m]) for m in selected_months]
         a_vals = [float(ai_df.loc[i, m]) for m in selected_months]
 
-        if is_stock_kpi(kpi):
-            t_nz = [v for v in t_vals if v != 0]
-            a_nz = [v for v in a_vals if v != 0]
-            period_target = t_nz[-1] if t_nz else 0.0
-            period_ach = a_nz[-1] if a_nz else 0.0
-        else:
-            period_target = sum(t_vals)
-            period_ach = sum(a_vals)
-
+        period_target = summarize_values(t_vals, kpi)
+        period_ach = summarize_values(a_vals, kpi)
         ach_pct = (period_ach / period_target * 100) if period_target != 0 else 0.0
+
         rows.append({
             "KPI": kpi,
             "Period Target": period_target,
@@ -357,7 +352,7 @@ branches = bc_saved["Branch Name"].dropna().tolist()
 tab_exec, tab_range, tab_branch, tab_edit_t, tab_edit_a, tab_charts = st.tabs([
     "🏠 আঞ্চলিক সামারি",
     "🗓️ কাস্টম মাস-রেঞ্জ তুলনা",
-    "🏢 শাখাভিত্তিক অর্জন ও এন্ট্রি",
+    "🏢 অঞ্চল ও শাখাভিত্তিক অর্জন",
     "🎯 মান্থলি টার্গেট (এডিট)",
     "✍️ আঞ্চলিক অর্জন (এডিট)",
     "📈 গ্রাফিক্যাল স্লাইড (Charts)",
@@ -452,73 +447,127 @@ with tab_range:
             hide_index=True,
         )
 
-# --- ট্যাব ৩: শাখাভিত্তিক অর্জন ও মাসিক এন্ট্রি ---
+# --- ট্যাব ৩: অঞ্চল ও শাখাভিত্তিক অর্জন ও মাসিক এন্ট্রি ---
 with tab_branch:
-    st.subheader("🏢 শাখাভিত্তিক টার্গেট, অর্জন ও মাসিক এন্ট্রি")
-    selected_branch = st.selectbox("শাখা নির্বাচন করুন:", branches, key="branch_view_sel")
-
-    b_target_row = bc_saved[bc_saved["Branch Name"] == selected_branch].iloc[0]
-    sub_bma = bma_saved[bma_saved["Branch Name"] == selected_branch].copy().reset_index(drop=True)
-
-    branch_summary_rows = []
-    for kpi in BRANCH_KPI_LIST:
-        row_match = sub_bma[sub_bma["KPI"] == kpi]
-        vals = [float(row_match.iloc[0][m]) for m in MONTH_COLS] if not row_match.empty else [0.0] * len(MONTH_COLS)
-        if is_stock_kpi(kpi):
-            nz = [v for v in vals if v != 0]
-            ach_val = nz[-1] if nz else 0.0
-        else:
-            ach_val = sum(vals)
-
-        t_col = BRANCH_TARGET_COL_MAP[kpi]
-        target_val = float(b_target_row[t_col])
-        pct = (ach_val / target_val * 100) if target_val != 0 else 0.0
-
-        branch_summary_rows.append({
-            "সূচক (KPI)": kpi,
-            "বার্ষিক টার্গেট": target_val,
-            "এ পর্যন্ত অর্জন": ach_val,
-            "ঘাটতি / বাকি": target_val - ach_val,
-            "অর্জন %": pct,
-        })
-
-    st.dataframe(
-        pd.DataFrame(branch_summary_rows)
-        .style.format({
-            "বার্ষিক টার্গেট": "{:,.0f}",
-            "এ পর্যন্ত অর্জন": "{:,.0f}",
-            "ঘাটতি / বাকি": "{:,.0f}",
-            "অর্জন %": "{:.1f}%",
-        })
-        .map(style_pct, subset=["অর্জন %"]),
-        use_container_width=True,
-        hide_index=True,
+    st.subheader("🏢 অঞ্চল ও শাখাভিত্তিক টার্গেট, অর্জন ও মাসিক এন্ট্রি")
+    selected_view = st.selectbox(
+        "অঞ্চল অথবা শাখা নির্বাচন করুন:",
+        [REGION_OPTION] + branches,
+        key="branch_view_sel",
     )
 
-    st.markdown(f"#### ✍️ {selected_branch} শাখার মাসিক অর্জন এডিট করুন (Jul-26 – Jun-27)")
-    edited_sub = st.data_editor(
-        sub_bma.drop(columns=["Branch Name"]),
-        use_container_width=True,
-        hide_index=True,
-        disabled=["KPI"],
-        key=f"editor_bma_{selected_branch}",
-        height=310,
-    )
+    if selected_view == REGION_OPTION:
+        st.info("📌 বর্তমানে **খুলশী অঞ্চলের সকল শাখার সমন্বিত (মোট)** টার্গেট ও অর্জন দেখানো হচ্ছে।")
 
-    sync_region = st.checkbox("সেভ করার সময় আঞ্চলিক অর্জন (Achievement Input) স্বয়ংক্রিয়ভাবে আপডেট করুন", value=True)
-    if st.button(f"💾 {selected_branch}-এর মাসিক অর্জন সেভ করুন", type="primary"):
-        edited_sub.insert(0, "Branch Name", selected_branch)
-        other_branches = bma_saved[bma_saved["Branch Name"] != selected_branch]
-        updated_bma = pd.concat([other_branches, edited_sub], ignore_index=True)
+        region_rows = []
+        monthly_breakdown = []
+        for kpi in BRANCH_KPI_LIST:
+            t_col = BRANCH_TARGET_COL_MAP[kpi]
+            total_target = float(bc_saved[t_col].sum())
 
-        updated_ai = (
-            aggregate_branch_monthly_to_region(ai_saved, updated_bma)
-            if sync_region
-            else ai_saved
+            sub_kpi = bma_saved[bma_saved["KPI"] == kpi]
+            month_sums = [
+                float(pd.to_numeric(sub_kpi[m], errors="coerce").fillna(0.0).sum()) if not sub_kpi.empty else 0.0
+                for m in MONTH_COLS
+            ]
+            ach_val = summarize_values(month_sums, kpi)
+            pct = (ach_val / total_target * 100) if total_target != 0 else 0.0
+
+            region_rows.append({
+                "সূচক (KPI)": kpi,
+                "আঞ্চলিক টার্গেট (মোট)": total_target,
+                "এ পর্যন্ত অর্জন (মোট)": ach_val,
+                "ঘাটতি / বাকি": total_target - ach_val,
+                "অর্জন %": pct,
+            })
+
+            m_row = {"KPI": kpi}
+            for m, val in zip(MONTH_COLS, month_sums):
+                m_row[m] = val
+            monthly_breakdown.append(m_row)
+
+        st.dataframe(
+            pd.DataFrame(region_rows)
+            .style.format({
+                "আঞ্চলিক টার্গেট (মোট)": "{:,.0f}",
+                "এ পর্যন্ত অর্জন (মোট)": "{:,.0f}",
+                "ঘাটতি / বাকি": "{:,.0f}",
+                "অর্জন %": "{:.1f}%",
+            })
+            .map(style_pct, subset=["অর্জন %"]),
+            use_container_width=True,
+            hide_index=True,
         )
-        save_all_data(bva_saved, mt_saved, updated_ai, bc_saved, updated_bma, filename=saved_name)
-        st.success(f"✅ {selected_branch} শাখার অর্জন সেভ হয়েছে!")
-        st.rerun()
+
+        with st.expander("📅 খুলশী অঞ্চলের মাসভিত্তিক মোট অর্জন (সকল শাখার যোগফল)"):
+            st.dataframe(
+                pd.DataFrame(monthly_breakdown).style.format({m: "{:,.0f}" for m in MONTH_COLS}),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+        st.caption("💡 মাসিক অর্জন এডিট করতে উপরের ড্রপডাউন থেকে যেকোনো একটি শাখা নির্বাচন করুন।")
+
+    else:
+        b_target_row = bc_saved[bc_saved["Branch Name"] == selected_view].iloc[0]
+        sub_bma = bma_saved[bma_saved["Branch Name"] == selected_view].copy().reset_index(drop=True)
+
+        branch_rows = []
+        for kpi in BRANCH_KPI_LIST:
+            row_match = sub_bma[sub_bma["KPI"] == kpi]
+            vals = [float(row_match.iloc[0][m]) for m in MONTH_COLS] if not row_match.empty else [0.0] * len(MONTH_COLS)
+            ach_val = summarize_values(vals, kpi)
+
+            t_col = BRANCH_TARGET_COL_MAP[kpi]
+            target_val = float(b_target_row[t_col])
+            pct = (ach_val / target_val * 100) if target_val != 0 else 0.0
+
+            branch_rows.append({
+                "সূচক (KPI)": kpi,
+                "বার্ষিক টার্গেট": target_val,
+                "এ পর্যন্ত অর্জন": ach_val,
+                "ঘাটতি / বাকি": target_val - ach_val,
+                "অর্জন %": pct,
+            })
+
+        st.dataframe(
+            pd.DataFrame(branch_rows)
+            .style.format({
+                "বার্ষিক টার্গেট": "{:,.0f}",
+                "এ পর্যন্ত অর্জন": "{:,.0f}",
+                "ঘাটতি / বাকি": "{:,.0f}",
+                "অর্জন %": "{:.1f}%",
+            })
+            .map(style_pct, subset=["অর্জন %"]),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        st.markdown(f"#### ✍️ {selected_view} শাখার মাসিক অর্জন এডিট করুন (Jul-26 – Jun-27)")
+        edited_sub = st.data_editor(
+            sub_bma.drop(columns=["Branch Name"]),
+            use_container_width=True,
+            hide_index=True,
+            disabled=["KPI"],
+            key=f"editor_bma_{selected_view}",
+            height=310,
+        )
+
+        sync_region = st.checkbox("সেভ করার সময় আঞ্চলিক অর্জন (Achievement Input) স্বয়ংক্রিয়ভাবে আপডেট করুন", value=True)
+        if st.button(f"💾 {selected_view}-এর মাসিক অর্জন সেভ করুন", type="primary"):
+            edited_sub_full = edited_sub.copy()
+            edited_sub_full.insert(0, "Branch Name", selected_view)
+            other_branches = bma_saved[bma_saved["Branch Name"] != selected_view]
+            updated_bma = pd.concat([other_branches, edited_sub_full], ignore_index=True)
+
+            updated_ai = (
+                aggregate_branch_monthly_to_region(ai_saved, updated_bma)
+                if sync_region
+                else ai_saved
+            )
+            save_all_data(bva_saved, mt_saved, updated_ai, bc_saved, updated_bma, filename=saved_name)
+            st.success(f"✅ {selected_view} শাখার অর্জন সেভ হয়েছে!")
+            st.rerun()
 
 # --- ট্যাব ৪: মান্থলি টার্গেট এডিট ---
 with tab_edit_t:

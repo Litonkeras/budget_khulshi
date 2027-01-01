@@ -121,6 +121,23 @@ def summarize_values(vals: list[float], kpi_name: str) -> float:
         return nz[-1] if nz else 0.0
     return sum(vals)
 
+def style_pct(val):
+    if isinstance(val, (int, float)):
+        if val >= 90:
+            return "background-color: #d4edda; color: #155724; font-weight: bold;"
+        if val >= 50:
+            return "background-color: #fff3cd; color: #856404;"
+        return "background-color: #f8d7da; color: #721c24;"
+    return ""
+
+def style_variance(val):
+    if isinstance(val, (int, float)):
+        if val > 0:
+            return "background-color: #d4edda; color: #155724;"
+        if val < 0:
+            return "background-color: #f8d7da; color: #721c24;"
+    return ""
+
 def create_branch_targets_15(branches: list[str], bc_excel: pd.DataFrame | None = None) -> pd.DataFrame:
     rows = []
     for idx, branch in enumerate(branches, start=1):
@@ -150,8 +167,7 @@ def create_branch_monthly_ach_15(branches: list[str]) -> pd.DataFrame:
             rows.append(row)
     return pd.DataFrame(rows)
 
-def normalize_15_kpis_df(df: pd.DataFrame, id_cols: list[str]) -> pd.DataFrame:
-    """যে কোনো আপলোড বা সেভ করা টেবিলে সব ১৫টি KPI নিশ্চিত করে।"""
+def normalize_15_kpis_df(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     if len(out) < len(ALL_15_KPIS):
         existing = set(out["KPI"].astype(str)) if "KPI" in out.columns else set()
@@ -211,7 +227,6 @@ def parse_excel_workbook(file_obj):
     branches = bc["Branch Name"].dropna().tolist()
     bt_15 = create_branch_targets_15(branches, bc)
     bma_15 = create_branch_monthly_ach_15(branches)
-
     return bva, mt, ai, bt_15, bma_15
 
 def save_all_data(bva, mt, ai, bt_15, bma_15, filename="Khulshi Region Budget Dashboard 26-27.xlsx"):
@@ -228,9 +243,9 @@ def load_all_data():
     if not all(os.path.exists(FILES[k]) for k in required):
         return None, None, None, None, None, None
 
-    bva = normalize_15_kpis_df(pd.read_pickle(FILES["budget_vs_ach"]), ["Sl", "KPI"])
-    mt = normalize_15_kpis_df(pd.read_pickle(FILES["monthly_target"]), ["Sl", "KPI"])
-    ai = normalize_15_kpis_df(pd.read_pickle(FILES["achievement_input"]), ["Sl", "KPI"])
+    bva = normalize_15_kpis_df(pd.read_pickle(FILES["budget_vs_ach"]))
+    mt = normalize_15_kpis_df(pd.read_pickle(FILES["monthly_target"]))
+    ai = normalize_15_kpis_df(pd.read_pickle(FILES["achievement_input"]))
     bt_15 = pd.read_pickle(FILES["branch_targets_15"])
 
     for kpi in ALL_15_KPIS:
@@ -238,10 +253,11 @@ def load_all_data():
             bt_15[kpi] = 0.0
 
     branches = bt_15["Branch Name"].dropna().tolist()
-    if os.path.exists(FILES["branch_monthly_ach_15"]):
-        bma_15 = pd.read_pickle(FILES["branch_monthly_ach_15"])
-    else:
-        bma_15 = create_branch_monthly_ach_15(branches)
+    bma_15 = (
+        pd.read_pickle(FILES["branch_monthly_ach_15"])
+        if os.path.exists(FILES["branch_monthly_ach_15"])
+        else create_branch_monthly_ach_15(branches)
+    )
 
     filename = "Saved Workbook"
     if os.path.exists(META_FILE):
@@ -267,6 +283,51 @@ def aggregate_branch_monthly_to_region(ai_df: pd.DataFrame, bma_df: pd.DataFrame
             if vals.sum() > 0:
                 updated_ai.loc[idx, m] = vals.max() if is_stock_kpi(kpi_name) else vals.sum()
     return updated_ai
+
+def sync_branch_targets_to_region(
+    bva_df: pd.DataFrame,
+    mt_df: pd.DataFrame,
+    bt_df: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """ঐচ্ছিক: শাখাগুলোর বার্ষিক টার্গেটের যোগফল অনুযায়ী আঞ্চলিক Annual Target ও Monthly Target সমন্বয় করে।"""
+    updated_bva = bva_df.copy()
+    updated_mt = mt_df.copy()
+
+    for idx, row in updated_mt.iterrows():
+        kpi_name = str(row["KPI"])
+        if kpi_name not in bt_df.columns:
+            continue
+
+        branch_sum = float(pd.to_numeric(bt_df[kpi_name], errors="coerce").fillna(0.0).sum())
+        if branch_sum <= 0:
+            continue
+
+        if idx < len(updated_bva):
+            updated_bva.loc[idx, "Annual Target"] = branch_sum
+
+        month_vals = [float(updated_mt.loc[idx, m]) for m in MONTH_COLS]
+        if is_stock_kpi(kpi_name):
+            nonzero_idx = [i for i, v in enumerate(month_vals) if v != 0]
+            target_idx = nonzero_idx[-1] if nonzero_idx else len(MONTH_COLS) - 1
+            old_last = month_vals[target_idx]
+            if old_last != 0:
+                ratio = branch_sum / old_last
+                for m in MONTH_COLS:
+                    updated_mt.loc[idx, m] = float(updated_mt.loc[idx, m]) * ratio
+            else:
+                updated_mt.loc[idx, MONTH_COLS[target_idx]] = branch_sum
+        else:
+            old_total = sum(month_vals)
+            if old_total != 0:
+                ratio = branch_sum / old_total
+                for m in MONTH_COLS:
+                    updated_mt.loc[idx, m] = float(updated_mt.loc[idx, m]) * ratio
+            else:
+                per_month = branch_sum / len(MONTH_COLS)
+                for m in MONTH_COLS:
+                    updated_mt.loc[idx, m] = per_month
+
+    return updated_bva, updated_mt
 
 def calculate_summary(bva_df, mt_df, ai_df) -> pd.DataFrame:
     rows = []
@@ -326,23 +387,6 @@ def calculate_range_summary(mt_df, ai_df, selected_months: list[str]) -> pd.Data
             "Implementation %": ach_pct,
         })
     return pd.DataFrame(rows)
-
-def style_pct(val):
-    if isinstance(val, (int, float)):
-        if val >= 90:
-            return "background-color: #d4edda; color: #155724; font-weight: bold;"
-        if val >= 50:
-            return "background-color: #fff3cd; color: #856404;"
-        return "background-color: #f8d7da; color: #721c24;"
-    return ""
-
-def style_variance(val):
-    if isinstance(val, (int, float)):
-        if val > 0:
-            return "background-color: #d4edda; color: #155724;"
-        if val < 0:
-            return "background-color: #f8d7da; color: #721c24;"
-    return ""
 
 # ---------------------------------------------------------
 # ৪. সাইডবার: ফাইল আপলোড, স্থায়ী সেভ ও ডিলিট
@@ -475,7 +519,7 @@ with tab_range:
     )
     st.dataframe(styled_range, use_container_width=True, hide_index=True, height=560)
 
-# --- ট্যাব ৩: অঞ্চল ও শাখাভিত্তিক টার্গেট, অর্জন ও মাসিক এন্ট্রি (সব ১৫টি KPI) ---
+# --- ট্যাব ৩: অঞ্চল ও শাখাভিত্তিক টার্গেট, অর্জন ও মাসিক এন্ট্রি ---
 with tab_branch:
     st.subheader("🏢 অঞ্চল ও শাখাভিত্তিক টার্গেট, অর্জন ও মাসিক এন্ট্রি (সব ১৫টি KPI)")
     selected_view = st.selectbox(
@@ -541,8 +585,18 @@ with tab_branch:
                 disabled=["Sl", "Branch Name"],
                 key="editor_bt_15",
             )
+            sync_region_target_all = st.checkbox(
+                "ঐচ্ছিক: সেভ করলে আঞ্চলিক টার্গেট (Budget vs Achievement ও Monthly Target) সমন্বয় করুন",
+                value=False,
+                key="sync_region_target_all",
+            )
             if st.button("💾 শাখাগুলোর বার্ষিক টার্গেট সেভ করুন", type="primary"):
-                save_all_data(bva_saved, mt_saved, ai_saved, edited_bt, bma_saved, filename=saved_name)
+                updated_bva, updated_mt = (
+                    sync_branch_targets_to_region(bva_saved, mt_saved, edited_bt)
+                    if sync_region_target_all
+                    else (bva_saved, mt_saved)
+                )
+                save_all_data(updated_bva, updated_mt, ai_saved, edited_bt, bma_saved, filename=saved_name)
                 st.success("✅ শাখাগুলোর বার্ষিক টার্গেট সেভ হয়েছে!")
                 st.rerun()
 
@@ -604,7 +658,16 @@ with tab_branch:
             height=420,
         )
 
-        sync_region = st.checkbox("সেভ করার সময় আঞ্চলিক অর্জন (Achievement Input) স্বয়ংক্রিয়ভাবে আপডেট করুন", value=True)
+        sync_region = st.checkbox(
+            "সেভ করার সময় আঞ্চলিক অর্জন (Achievement Input) স্বয়ংক্রিয়ভাবে আপডেট করুন",
+            value=True,
+        )
+        sync_region_target = st.checkbox(
+            "ঐচ্ছিক: শাখার বার্ষিক টার্গেট পরিবর্তনের সাথে আঞ্চলিক টার্গেটও সমন্বয় করুন",
+            value=False,
+            key=f"sync_region_target_{selected_view}",
+        )
+
         if st.button(f"💾 {selected_view}-এর টার্গেট ও মাসিক অর্জন সেভ করুন", type="primary"):
             updated_bt = bt_saved.copy()
             for _, r in edited_branch_t.iterrows():
@@ -620,7 +683,13 @@ with tab_branch:
                 if sync_region
                 else ai_saved
             )
-            save_all_data(bva_saved, mt_saved, updated_ai, updated_bt, updated_bma, filename=saved_name)
+            updated_bva, updated_mt = (
+                sync_branch_targets_to_region(bva_saved, mt_saved, updated_bt)
+                if sync_region_target
+                else (bva_saved, mt_saved)
+            )
+
+            save_all_data(updated_bva, updated_mt, updated_ai, updated_bt, updated_bma, filename=saved_name)
             st.success(f"✅ {selected_view} শাখার টার্গেট ও মাসিক অর্জন সেভ হয়েছে!")
             st.rerun()
 
